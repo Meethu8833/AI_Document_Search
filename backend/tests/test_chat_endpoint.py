@@ -288,3 +288,61 @@ def test_no_direct_sdk_imports():
     assert "from pinecone" not in source
     assert "PineconeVectorStore" not in source
     assert "OpenAIEmbeddingProvider" not in source
+
+
+# =====================================================================
+# 6. LOCAL PROVIDER (OLLAMA) EXCEPTION MAPPING
+# =====================================================================
+
+def test_ollama_unavailable_mapping(mock_chat_service):
+    """Verify ChatServerUnavailableError maps to HTTP 503 with an actionable message."""
+    from app.utils.exceptions import ChatServerUnavailableError
+
+    mock_chat_service.chat.side_effect = ChatServerUnavailableError(
+        "Ollama server is unavailable at http://localhost:11434. "
+        "Make sure Ollama is running (`ollama serve`)."
+    )
+
+    response = client.post("/api/v1/chat", json={"question": "Test question"})
+
+    assert response.status_code == 503
+    data = response.json()
+    assert data["success"] is False
+    assert "Ollama server is unavailable" in data["message"]
+    assert "Make sure Ollama is running" in data["message"]
+    # No internal detail leaks beyond the operator-actionable hint.
+    assert "Traceback" not in data["message"]
+
+
+def test_ollama_model_not_installed_mapping(mock_chat_service):
+    """Verify ChatModelNotFoundError maps to HTTP 502 naming the missing model."""
+    from app.utils.exceptions import ChatModelNotFoundError
+
+    mock_chat_service.chat.side_effect = ChatModelNotFoundError(
+        "Ollama model 'llama3.2:3b' is not installed. "
+        "Install it with `ollama pull llama3.2:3b`."
+    )
+
+    response = client.post("/api/v1/chat", json={"question": "Test question"})
+
+    assert response.status_code == 502
+    data = response.json()
+    assert data["success"] is False
+    assert "llama3.2:3b" in data["message"]
+    assert "is not installed" in data["message"]
+
+
+def test_specific_handlers_win_over_generic_chat_handlers(mock_chat_service):
+    """Verify the new subclasses do not fall through to the generic transient/provider handlers."""
+    from app.utils.exceptions import ChatServerUnavailableError
+
+    # A plain ChatTransientError still yields the generic message...
+    mock_chat_service.chat.side_effect = ChatTransientError("some timeout")
+    generic = client.post("/api/v1/chat", json={"question": "Test question"})
+    assert generic.json()["message"] == "The AI service is temporarily unavailable. Please try again."
+
+    # ...while its ChatServerUnavailableError subclass gets the specific one.
+    mock_chat_service.chat.side_effect = ChatServerUnavailableError("Ollama server is unavailable at X.")
+    specific = client.post("/api/v1/chat", json={"question": "Test question"})
+    assert specific.status_code == 503
+    assert specific.json()["message"] == "Ollama server is unavailable at X."

@@ -1,21 +1,32 @@
 """LLM Chat Provider abstractions and concrete implementations.
 
-Defines the interface for interacting with LLM providers and implements
-the OpenAI Chat Completions provider with custom error translation and retry logic.
+Defines the interface for interacting with LLM providers and implements:
+
+* :class:`OllamaChatProvider` — the project default. Talks to a locally running
+  Ollama server over HTTP, so generation is free, offline, and needs no API key.
+* :class:`OpenAIChatProvider` — retained as an optional provider, selected with
+  ``CHAT_PROVIDER=openai``.
+
+Both translate vendor failures into the shared domain exception hierarchy and
+share the same bounded exponential-backoff retry policy.
 """
 
 import abc
 import asyncio
+import json
 import logging
 import os
-from typing import Optional
+from typing import Any, Dict, Optional
 from pydantic import BaseModel, Field
+import httpx
 import openai
 from openai import AsyncOpenAI
 
 from app.utils.exceptions import (
     ChatAuthenticationError,
+    ChatModelNotFoundError,
     ChatRateLimitError,
+    ChatServerUnavailableError,
     ChatTransientError,
     ChatInvalidResponseError,
     ChatProviderError,
@@ -68,7 +79,34 @@ class ChatProvider(abc.ABC):
         pass
 
 
-class OpenAIChatProvider(ChatProvider):
+class _TransientRetryMixin:
+    """Shared bounded exponential-backoff policy for transient provider failures.
+
+    Implementing providers must define ``max_retries`` and ``backoff_factor``.
+    """
+
+    max_retries: int
+    backoff_factor: float
+
+    async def _handle_transient_error(self, exc: ChatProviderError, attempt: int) -> None:
+        """Determines if a transient exception can be retried and applies bounded backoff."""
+        if attempt >= self.max_retries:
+            logger.error("LLM completion request failed: Max retries (%d) reached.", self.max_retries)
+            raise exc
+
+        # Calculate bounded backoff delay: capped at 30 seconds
+        delay = min(30.0, self.backoff_factor ** attempt)
+        logger.warning(
+            "Transient provider error encountered: %s. Retrying attempt %d/%d in %.2fs...",
+            exc.__class__.__name__,
+            attempt + 1,
+            self.max_retries,
+            delay
+        )
+        await asyncio.sleep(delay)
+
+
+class OpenAIChatProvider(_TransientRetryMixin, ChatProvider):
     """Concrete chat provider implementing the OpenAI Chat Completions API.
 
     Features transient error retry with bounded exponential backoff and timeout configuration.
@@ -212,19 +250,261 @@ class OpenAIChatProvider(ChatProvider):
                 logger.error("Unexpected error in OpenAI chat provider: %s", str(err))
                 raise ChatProviderError(f"Unexpected provider error: {str(err)}") from err
 
-    async def _handle_transient_error(self, exc: ChatProviderError, attempt: int) -> None:
-        """Determines if a transient exception can be retried and applies bounded backoff."""
-        if attempt >= self.max_retries:
-            logger.error("LLM completion request failed: Max retries (%d) reached.", self.max_retries)
-            raise exc
 
-        # Calculate bounded backoff delay: capped at 30 seconds
-        delay = min(30.0, self.backoff_factor ** attempt)
-        logger.warning(
-            "Transient provider error encountered: %s. Retrying attempt %d/%d in %.2fs...",
-            exc.__class__.__name__,
-            attempt + 1,
-            self.max_retries,
-            delay
+# =====================================================================
+# LOCAL OLLAMA CHAT PROVIDER (PROJECT DEFAULT)
+# =====================================================================
+
+DEFAULT_OLLAMA_BASE_URL = "http://localhost:11434"
+DEFAULT_OLLAMA_CHAT_MODEL = "llama3.2:3b"
+DEFAULT_OLLAMA_TIMEOUT = 120.0
+
+
+class OllamaChatProvider(_TransientRetryMixin, ChatProvider):
+    """Concrete chat provider backed by a locally running Ollama server.
+
+    Generation runs entirely on the local machine: no API key, no quota, and no
+    request to any vendor endpoint. The server is reached over its HTTP API
+    (``POST /api/chat``) using ``httpx.AsyncClient``, which is already a project
+    dependency and is natively async — so no thread offloading is needed and the
+    FastAPI event loop is never blocked.
+
+    Streaming is disabled: ``ChatGeneration`` is a single complete answer, and the
+    non-streaming response carries the token counters in one payload.
+    """
+
+    def __init__(
+        self,
+        base_url: Optional[str] = None,
+        model: Optional[str] = None,
+        max_retries: int = 3,
+        backoff_factor: float = 2.0,
+        timeout: Optional[float] = None,
+        temperature: float = 0.0,
+        client: Optional[httpx.AsyncClient] = None,
+    ) -> None:
+        """Initializes the OllamaChatProvider.
+
+        Args:
+            base_url: Ollama server root URL. Defaults to OLLAMA_BASE_URL env or http://localhost:11434.
+            model: Ollama model tag. Defaults to OLLAMA_CHAT_MODEL env or 'llama3.2:3b'.
+            max_retries: Maximum number of retries for transient errors.
+            backoff_factor: Multiplier for exponential backoff delay calculation.
+            timeout: Request timeout in seconds. Defaults to OLLAMA_TIMEOUT env or 120.
+                Local CPU inference is far slower than a hosted API, hence the generous default.
+            temperature: Sampling temperature. Defaults to 0.0 to keep answers tightly
+                grounded in the retrieved context.
+            client: Optional pre-built AsyncClient (used by tests to inject a transport).
+        """
+        raw_base_url = base_url or os.getenv("OLLAMA_BASE_URL") or DEFAULT_OLLAMA_BASE_URL
+        self._base_url = raw_base_url.rstrip("/")
+        self._model = model or os.getenv("OLLAMA_CHAT_MODEL") or DEFAULT_OLLAMA_CHAT_MODEL
+
+        if timeout is None:
+            env_timeout = os.getenv("OLLAMA_TIMEOUT")
+            timeout = float(env_timeout) if env_timeout else DEFAULT_OLLAMA_TIMEOUT
+
+        self.max_retries = max_retries
+        self.backoff_factor = backoff_factor
+        self.timeout = timeout
+        self.temperature = temperature
+
+        # A single long-lived client keeps the connection pool warm across requests.
+        self.client = client or httpx.AsyncClient(timeout=self.timeout)
+
+    @property
+    def model_name(self) -> str:
+        """Returns the configured model name."""
+        return self._model
+
+    @property
+    def base_url(self) -> str:
+        """Returns the normalized Ollama server root URL."""
+        return self._base_url
+
+    @property
+    def chat_url(self) -> str:
+        """Returns the fully qualified Ollama chat completions endpoint."""
+        return f"{self._base_url}/api/chat"
+
+    def _build_payload(self, system_prompt: str, user_prompt: str) -> Dict[str, Any]:
+        """Builds the Ollama /api/chat request body.
+
+        The grounded system/user prompts arrive verbatim from PromptBuilder and are
+        mapped onto Ollama's message roles without alteration.
+        """
+        return {
+            "model": self._model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "stream": False,
+            "options": {"temperature": self.temperature},
+        }
+
+    async def generate(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> ChatGeneration:
+        """Executes a local Ollama chat call with retry logic and error wrapping."""
+        attempt = 0
+        while True:
+            try:
+                logger.info(
+                    "Sending Ollama chat request | model=%s | base_url=%s | timeout=%.2fs | attempt=%d",
+                    self._model,
+                    self._base_url,
+                    self.timeout,
+                    attempt + 1
+                )
+
+                response = await self.client.post(
+                    self.chat_url,
+                    json=self._build_payload(system_prompt, user_prompt),
+                    timeout=self.timeout,
+                )
+
+                # 1. Translate HTTP status codes before touching the body
+                if response.status_code >= 400:
+                    self._raise_for_status(response, attempt)
+
+                # 2. Parse and validate the payload
+                return self._parse_generation(response)
+
+            except httpx.ConnectError:
+                exc = ChatServerUnavailableError(
+                    f"Ollama server is unavailable at {self._base_url}. "
+                    "Make sure Ollama is running (`ollama serve`)."
+                )
+                await self._handle_transient_error(exc, attempt)
+                attempt += 1
+
+            except httpx.TimeoutException:
+                exc = ChatTransientError(
+                    f"Ollama request timed out after {self.timeout:.0f}s "
+                    f"(model={self._model}). Local generation may need a longer OLLAMA_TIMEOUT."
+                )
+                await self._handle_transient_error(exc, attempt)
+                attempt += 1
+
+            except httpx.HTTPError as err:
+                # Remaining transport-level failures (protocol errors, read errors, ...)
+                exc = ChatTransientError(f"Ollama transport error: {str(err)}")
+                await self._handle_transient_error(exc, attempt)
+                attempt += 1
+
+            except _RetryableStatusError as err:
+                await self._handle_transient_error(err.domain_error, attempt)
+                attempt += 1
+
+            except ChatProviderError:
+                # Non-transient domain errors (model missing, invalid response, bad request)
+                # and exhausted-retry errors propagate untouched.
+                raise
+
+            except Exception as err:
+                logger.error("Unexpected error in Ollama chat provider: %s", str(err))
+                raise ChatProviderError(f"Unexpected provider error: {str(err)}") from err
+
+    def _raise_for_status(self, response: httpx.Response, attempt: int) -> None:
+        """Maps a non-2xx Ollama response onto the domain exception hierarchy.
+
+        Raises:
+            ChatModelNotFoundError: The model tag is not installed on the server.
+            ChatProviderError: Non-transient client error.
+            _RetryableStatusError: Server-side error worth retrying.
+        """
+        detail = self._extract_error_detail(response)
+        status_code = response.status_code
+
+        # Ollama answers 404 with "model '<tag>' not found" when the tag was never pulled.
+        if status_code == 404:
+            logger.error("Ollama model not installed | model=%s | detail=%s", self._model, detail)
+            raise ChatModelNotFoundError(
+                f"Ollama model '{self._model}' is not installed. "
+                f"Install it with `ollama pull {self._model}`."
+            )
+
+        if status_code >= 500:
+            raise _RetryableStatusError(
+                ChatTransientError(f"Ollama server error ({status_code}): {detail}")
+            )
+
+        logger.error("Ollama non-transient status error (%d): %s", status_code, detail)
+        raise ChatProviderError(f"Ollama request failed ({status_code}): {detail}")
+
+    @staticmethod
+    def _extract_error_detail(response: httpx.Response) -> str:
+        """Best-effort extraction of Ollama's JSON 'error' field, falling back to raw text."""
+        try:
+            body = response.json()
+        except (json.JSONDecodeError, ValueError):
+            return response.text.strip()
+        if isinstance(body, dict) and body.get("error"):
+            return str(body["error"])
+        return response.text.strip()
+
+    def _parse_generation(self, response: httpx.Response) -> ChatGeneration:
+        """Normalizes an Ollama /api/chat payload into the shared ChatGeneration schema."""
+        try:
+            body = response.json()
+        except (json.JSONDecodeError, ValueError) as err:
+            raise ChatInvalidResponseError(
+                "Ollama returned a non-JSON response body."
+            ) from err
+
+        if not isinstance(body, dict):
+            raise ChatInvalidResponseError("Ollama returned an empty or invalid response.")
+
+        message = body.get("message")
+        if not isinstance(message, dict):
+            raise ChatInvalidResponseError("Ollama returned an empty or invalid response.")
+
+        answer = message.get("content")
+        if answer is None or not isinstance(answer, str) or not answer.strip():
+            raise ChatInvalidResponseError(
+                "Ollama returned a missing, empty, or whitespace-only answer."
+            )
+
+        # Ollama reports token counts under different names than OpenAI, and omits
+        # them entirely for some models. Missing counters stay None rather than 0,
+        # so the API never reports invented usage figures.
+        prompt_tokens = _coerce_token_count(body.get("prompt_eval_count"))
+        completion_tokens = _coerce_token_count(body.get("eval_count"))
+        if prompt_tokens is None and completion_tokens is None:
+            total_tokens = None
+        else:
+            total_tokens = (prompt_tokens or 0) + (completion_tokens or 0)
+
+        # The server echoes the resolved model tag; fall back to the configured one.
+        model = body.get("model") if isinstance(body.get("model"), str) and body.get("model") else self._model
+
+        return ChatGeneration(
+            answer=answer,
+            model=model,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=total_tokens,
         )
-        await asyncio.sleep(delay)
+
+
+class _RetryableStatusError(Exception):
+    """Internal signal carrying a retryable domain error out of status translation.
+
+    Kept private to this module: it never escapes ``generate``, which either retries
+    or re-raises the wrapped :class:`ChatProviderError`.
+    """
+
+    def __init__(self, domain_error: ChatProviderError) -> None:
+        self.domain_error = domain_error
+        super().__init__(str(domain_error))
+
+
+def _coerce_token_count(value: Any) -> Optional[int]:
+    """Returns a non-negative int token counter, or None when absent/unusable."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    count = int(value)
+    return count if count >= 0 else None

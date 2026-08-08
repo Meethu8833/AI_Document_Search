@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.rag.chat_provider import ChatProvider
-from app.rag.prompt_builder import PromptBuilder, PromptRequest
+from app.rag.prompt_builder import NOT_FOUND_ANSWER, PromptBuilder, PromptRequest
 from app.rag.retrieval_service import RetrievalService, RetrievalRequest
 from app.utils.exceptions import (
     ChatServiceError,
@@ -113,7 +113,7 @@ class ChatResponse(BaseModel):
                 "document_id": "4ef0f56b-acde-4f11-b8de-acde48001122",
                 "retrieved_count": 1,
                 "used_context_count": 1,
-                "model": "gpt-4o-mini",
+                "model": "llama3.2:3b",
                 "latency_ms": 1450.5,
                 "prompt_tokens": 120,
                 "completion_tokens": 45,
@@ -206,6 +206,34 @@ class ChatService:
             logger.error("Prompt building phase failed in ChatService: %s", str(err))
             raise ChatPromptBuildError(f"Prompt build step failed: {str(err)}") from err
         prompt_latency = (time.perf_counter() - prompt_start) * 1000.0
+
+        # 2b. Grounding guard: with no document excerpt in the context there is nothing
+        # for the model to ground an answer in, and asking it anyway invites an answer
+        # from general knowledge. Return the canonical not-found answer directly instead.
+        if not prompt_result.has_context:
+            overall_latency = (time.perf_counter() - overall_start) * 1000.0
+            logger.info(
+                "Chat request answered without LLM call: no usable document context | "
+                "retrieved_count=%d | document_id=%s | "
+                "latency_ms=%.2f (retrieval_ms=%.2f, prompt_ms=%.2f)",
+                retrieval_result.result_count,
+                request.document_id or "None",
+                overall_latency,
+                retrieval_latency,
+                prompt_latency
+            )
+            return ChatResponse(
+                answer=NOT_FOUND_ANSWER,
+                sources=[],
+                document_id=request.document_id,
+                retrieved_count=retrieval_result.result_count,
+                used_context_count=0,
+                model=self.chat_provider.model_name,
+                latency_ms=overall_latency,
+                prompt_tokens=None,
+                completion_tokens=None,
+                total_tokens=None
+            )
 
         # 3. LLM Generation Phase
         llm_start = time.perf_counter()

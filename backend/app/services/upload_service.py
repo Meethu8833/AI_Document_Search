@@ -9,7 +9,11 @@ import uuid
 from pathlib import Path
 from fastapi import UploadFile
 
-from app.utils.exceptions import InvalidFileException, FileSizeLimitExceededException
+from app.utils.exceptions import (
+    DocumentUploadError,
+    InvalidFileException,
+    FileSizeLimitExceededException,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -161,8 +165,8 @@ class UploadService:
         #      `chunks = text_splitter.split_text(text)`
         #
         # 3. EMBEDDING GENERATION:
-        #    - Load OpenAI Embeddings or standard LangChain HuggingFace/Cohere models:
-        #      `embeddings_model = OpenAIEmbeddings(model="text-embedding-3-small")`
+        #    - Load the local Sentence Transformers embedding model:
+        #      `embeddings_model = SentenceTransformer("BAAI/bge-small-en-v1.5")`
         #      `vectors = embeddings_model.embed_documents(chunks)`
         #
         # 4. VECTOR DATABASE INGESTION:

@@ -139,7 +139,7 @@ async def test_successful_ingestion(
         )
     mock_embedding_service.generate_embeddings.return_value = EmbeddingResult(
         document_id=document_id,
-        model="text-embedding-3-small",
+        model="BAAI/bge-small-en-v1.5",
         embedding_dimension=1536,
         embedding_count=3,
         embeddings=single_embs
@@ -160,7 +160,7 @@ async def test_successful_ingestion(
     assert result.chunk_count == 3
     assert result.embedding_count == 3
     assert result.vector_count == 3
-    assert result.embedding_model == "text-embedding-3-small"
+    assert result.embedding_model == "BAAI/bge-small-en-v1.5"
     assert result.embedding_dimension == 1536
     assert result.duration_ms > 0
 
@@ -400,6 +400,202 @@ async def test_re_ingestion_deletes_existing_vectors_before_new_upsert(
     # Delete is the first call, upsert is the second
     assert calls[0][0] == 'delete'
     assert calls[1][0] == 'upsert'
+
+
+# =====================================================================
+# 6b. MISSING PINECONE NAMESPACE DURING INGESTION
+#
+# These wire a real PineconeVectorStore (with the Pinecone SDK mocked out — no
+# network calls) into IngestionService, so the namespace handling is exercised
+# through the actual pipeline rather than a stubbed vector store.
+# =====================================================================
+
+def _namespace_not_found_error():
+    """Builds the real SDK exception Pinecone raises for an absent namespace."""
+    from pinecone.exceptions import NotFoundException
+
+    return NotFoundException(
+        message="Namespace not found",
+        status_code=404,
+        error_code="NOT_FOUND",
+        body={"error": {"code": "NOT_FOUND", "message": "Namespace not found"}},
+    )
+
+
+@pytest.fixture
+def real_vector_store(monkeypatch):
+    """A real PineconeVectorStore backed by a mocked Pinecone SDK client."""
+    from app.rag.vector_store import PineconeVectorStore
+
+    monkeypatch.setenv("PINECONE_API_KEY", "test-env-key")
+    monkeypatch.setenv("PINECONE_INDEX_NAME", "test-env-index")
+
+    with patch("app.rag.vector_store.Pinecone") as mock_class:
+        mock_client = MagicMock()
+        mock_index = MagicMock()
+        idx = MagicMock()
+        idx.name = "test-env-index"
+        mock_client.list_indexes.return_value = [idx]
+        mock_client.Index.return_value = mock_index
+        mock_class.return_value = mock_client
+
+        store = PineconeVectorStore()
+        yield store, mock_index
+
+
+def _make_embedding_result(document_id: str) -> EmbeddingResult:
+    """Single-chunk EmbeddingResult using the project's 384-dimension vectors."""
+    return EmbeddingResult(
+        document_id=document_id,
+        model="BAAI/bge-small-en-v1.5",
+        embedding_dimension=384,
+        embedding_count=1,
+        embeddings=[
+            SingleEmbedding(
+                document_id=document_id,
+                chunk_id="chunk-1",
+                chunk_index=0,
+                page=1,
+                text="chunk",
+                character_count=5,
+                embedding=[0.1] * 384,
+                metadata=EmbeddingChunkMetadata(
+                    document_id=document_id, page=1, chunk_index=0, source="manual.pdf"
+                ),
+            )
+        ],
+    )
+
+
+@pytest.mark.anyio
+async def test_missing_namespace_during_pre_upsert_delete_does_not_fail_ingestion(
+    temp_pdf, mock_pdf_loader, mock_text_chunker, mock_embedding_service, real_vector_store
+):
+    """First ingestion into an absent namespace must succeed, not raise VectorStoreIngestionError."""
+    store, mock_index = real_vector_store
+    document_id = "first-ingestion-doc"
+
+    mock_pdf_loader.extract.return_value = {
+        "document_id": document_id,
+        "page_count": 1,
+        "non_empty_page_count": 1,
+        "character_count": 5,
+    }
+    mock_text_chunker.chunk_document.return_value = {"chunk_count": 1}
+    mock_embedding_service.generate_embeddings.return_value = _make_embedding_result(document_id)
+
+    # The namespace does not exist yet, so the pre-upsert cleanup 404s.
+    mock_index.delete.side_effect = _namespace_not_found_error()
+
+    service = IngestionService(
+        pdf_loader=mock_pdf_loader,
+        text_chunker=mock_text_chunker,
+        embedding_service=mock_embedding_service,
+        vector_store=store,
+    )
+
+    result = await service.ingest(file_path=temp_pdf, document_id=document_id, source="manual.pdf")
+
+    # Ingestion completed rather than failing with "Failed to store document vectors".
+    assert result.success is True
+    assert result.status == "completed"
+    assert result.document_id == document_id
+    assert result.vector_count == 1
+    assert result.embedding_dimension == 384
+
+    # The embedding -> delete -> upsert sequence is intact: cleanup was still
+    # attempted, and the upsert still ran afterwards.
+    mock_index.delete.assert_called_once_with(filter={"document_id": {"$eq": document_id}})
+    assert mock_index.upsert.call_count == 1
+    assert [c[0] for c in mock_index.method_calls] == ["delete", "upsert"]
+
+
+@pytest.mark.anyio
+async def test_rollback_still_runs_when_upsert_fails_after_missing_namespace(
+    temp_pdf, mock_pdf_loader, mock_text_chunker, mock_embedding_service, real_vector_store
+):
+    """A tolerated namespace 404 must not disable rollback on a genuine upsert failure."""
+    store, mock_index = real_vector_store
+    document_id = "rollback-doc"
+
+    mock_pdf_loader.extract.return_value = {
+        "document_id": document_id,
+        "page_count": 1,
+        "non_empty_page_count": 1,
+        "character_count": 5,
+    }
+    mock_text_chunker.chunk_document.return_value = {"chunk_count": 1}
+    mock_embedding_service.generate_embeddings.return_value = _make_embedding_result(document_id)
+
+    mock_index.delete.side_effect = _namespace_not_found_error()
+    mock_index.upsert.side_effect = Exception("Write quota exceeded")
+
+    service = IngestionService(
+        pdf_loader=mock_pdf_loader,
+        text_chunker=mock_text_chunker,
+        embedding_service=mock_embedding_service,
+        vector_store=store,
+    )
+
+    with pytest.raises(VectorStoreIngestionError) as exc_info:
+        await service.ingest(file_path=temp_pdf, document_id=document_id, source="manual.pdf")
+
+    # The upsert failure is preserved as the root cause.
+    assert "Vector store upsert failed" in str(exc_info.value)
+    assert isinstance(exc_info.value.__cause__, VectorStoreUpsertError)
+    assert "Write quota exceeded" in str(exc_info.value.__cause__)
+
+    # Rollback delete was still attempted after the failed upsert.
+    assert mock_index.delete.call_count == 2
+    assert [c[0] for c in mock_index.method_calls] == ["delete", "upsert", "delete"]
+
+
+@pytest.mark.anyio
+async def test_upsert_error_stays_root_cause_when_rollback_delete_genuinely_fails(
+    temp_pdf, mock_pdf_loader, mock_text_chunker, mock_embedding_service, real_vector_store
+):
+    """A missing namespace pre-upsert plus a genuine rollback failure must not mask the upsert error."""
+    store, mock_index = real_vector_store
+    document_id = "rollback-fail-doc"
+
+    mock_pdf_loader.extract.return_value = {
+        "document_id": document_id,
+        "page_count": 1,
+        "non_empty_page_count": 1,
+        "character_count": 5,
+    }
+    mock_text_chunker.chunk_document.return_value = {"chunk_count": 1}
+    mock_embedding_service.generate_embeddings.return_value = _make_embedding_result(document_id)
+
+    # Pre-upsert delete: tolerated 404. Rollback delete: genuine 500 -> must raise internally.
+    from pinecone.exceptions import ServiceException
+
+    mock_index.delete.side_effect = [
+        _namespace_not_found_error(),
+        ServiceException(message="Internal server error", status_code=500),
+    ]
+    mock_index.upsert.side_effect = Exception("Original upsert failure")
+
+    service = IngestionService(
+        pdf_loader=mock_pdf_loader,
+        text_chunker=mock_text_chunker,
+        embedding_service=mock_embedding_service,
+        vector_store=store,
+    )
+
+    with patch("app.rag.ingestion_service.logger") as mock_logger:
+        with pytest.raises(VectorStoreIngestionError) as exc_info:
+            await service.ingest(file_path=temp_pdf, document_id=document_id, source="manual.pdf")
+
+        # Original upsert failure remains the primary/root failure.
+        assert "Vector store upsert failed" in str(exc_info.value)
+        assert "Original upsert failure" in str(exc_info.value.__cause__)
+
+        # The rollback failure was logged, not raised.
+        logged = [str(call) for call in mock_logger.error.call_args_list]
+        assert any("ingestion_cleanup_failed" in entry for entry in logged)
+
+    assert mock_index.delete.call_count == 2
 
 
 # =====================================================================

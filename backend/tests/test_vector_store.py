@@ -3,7 +3,19 @@ import pytest
 from unittest.mock import MagicMock, patch
 from typing import List
 
-from app.rag.vector_store import PineconeVectorStore, SearchResult
+from pinecone.exceptions import (
+    NotFoundException,
+    UnauthorizedException,
+    ForbiddenException,
+    ServiceException,
+    PineconeApiException,
+)
+
+from app.rag.vector_store import (
+    PineconeVectorStore,
+    SearchResult,
+    _is_namespace_not_found_error,
+)
 from app.rag.embedding_service import EmbeddingResult, SingleEmbedding, EmbeddingChunkMetadata
 from app.utils.exceptions import (
     VectorStoreMissingAPIKeyError,
@@ -13,6 +25,19 @@ from app.utils.exceptions import (
     VectorStoreQueryError,
     VectorStoreDeleteError,
 )
+
+
+def namespace_not_found_error() -> NotFoundException:
+    """Builds the real SDK exception Pinecone raises for an absent namespace.
+
+    Constructed locally — no network call and no live Pinecone client involved.
+    """
+    return NotFoundException(
+        message="Namespace not found",
+        status_code=404,
+        error_code="NOT_FOUND",
+        body={"error": {"code": "NOT_FOUND", "message": "Namespace not found"}},
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -71,7 +96,7 @@ def make_embedding_result(doc_id: str, count: int) -> EmbeddingResult:
         
     return EmbeddingResult(
         document_id=doc_id,
-        model="text-embedding-3-small",
+        model="BAAI/bge-small-en-v1.5",
         embedding_dimension=3,
         embedding_count=count,
         embeddings=embeddings
@@ -301,6 +326,203 @@ async def test_query_failure_raises_exception(mock_pinecone):
     
     with pytest.raises(VectorStoreQueryError, match="Failed to query"):
         await store.query(query_embedding=[0.1, 0.2, 0.3], top_k=5)
+
+
+# =====================================================================
+# 6. TEST "NAMESPACE NOT FOUND" HANDLING
+#
+# A missing namespace is a legitimate empty state (first ingestion, or after a
+# full cleanup). It must not surface as an internal error, while every genuine
+# Pinecone failure must keep raising the existing domain exceptions.
+# =====================================================================
+
+@pytest.mark.anyio
+async def test_delete_namespace_not_found_is_successful_noop(mock_pinecone):
+    """A. delete() against a missing namespace is a no-op, not a VectorStoreError."""
+    store = PineconeVectorStore()
+    mock_pinecone["index"].delete.side_effect = namespace_not_found_error()
+
+    # Must not raise — returns None like a normal successful delete.
+    assert await store.delete(document_id="doc-new") is None
+
+    # The delete was still attempted with the correct filter.
+    mock_pinecone["index"].delete.assert_called_once_with(
+        filter={"document_id": {"$eq": "doc-new"}}
+    )
+
+
+@pytest.mark.anyio
+async def test_delete_is_idempotent_across_repeated_calls(mock_pinecone):
+    """A. Repeated deletes on a missing namespace stay safe and idempotent."""
+    store = PineconeVectorStore()
+    mock_pinecone["index"].delete.side_effect = namespace_not_found_error()
+
+    for _ in range(3):
+        await store.delete(document_id="doc-idempotent")
+
+    assert mock_pinecone["index"].delete.call_count == 3
+
+
+@pytest.mark.anyio
+async def test_query_namespace_not_found_returns_empty_list(mock_pinecone):
+    """B. query() against a missing namespace returns [] — RetrievalService's empty representation."""
+    store = PineconeVectorStore()
+    mock_pinecone["index"].query.side_effect = namespace_not_found_error()
+
+    results = await store.query(query_embedding=[0.1, 0.2, 0.3], top_k=5)
+
+    assert results == []
+    assert isinstance(results, list)
+
+
+@pytest.mark.anyio
+async def test_query_namespace_not_found_flows_through_retrieval_service(mock_pinecone):
+    """B. An absent namespace yields an empty RetrievalResult rather than an error."""
+    from unittest.mock import AsyncMock
+    from app.rag.retrieval_service import RetrievalService, RetrievalRequest
+
+    store = PineconeVectorStore()
+    mock_pinecone["index"].query.side_effect = namespace_not_found_error()
+
+    embedding_service = AsyncMock()
+    embedding_service.generate_query_embedding.return_value = [0.1, 0.2, 0.3]
+
+    service = RetrievalService(embedding_service=embedding_service, vector_store=store)
+    result = await service.retrieve(RetrievalRequest(question="anything at all?", top_k=5))
+
+    assert result.results == []
+    assert result.result_count == 0
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "genuine_error",
+    [
+        pytest.param(Exception("Delete request failed"), id="generic-exception"),
+        pytest.param(ServiceException(message="Internal server error", status_code=500), id="500-server-error"),
+        pytest.param(
+            NotFoundException(message="Index 'test-env-index' not found", status_code=404, error_code="NOT_FOUND"),
+            id="404-index-not-found",
+        ),
+        pytest.param(
+            PineconeApiException(message="Malformed filter expression", status_code=400),
+            id="400-bad-request",
+        ),
+    ],
+)
+async def test_delete_genuine_failures_still_raise(mock_pinecone, genuine_error):
+    """C. Real Pinecone failures — including a 404 for a missing index — still raise."""
+    store = PineconeVectorStore()
+    mock_pinecone["index"].delete.side_effect = genuine_error
+
+    with pytest.raises(VectorStoreDeleteError, match="Failed to delete"):
+        await store.delete(document_id="doc-789")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "genuine_error",
+    [
+        pytest.param(Exception("Read timed out"), id="generic-exception"),
+        pytest.param(ServiceException(message="Internal server error", status_code=500), id="500-server-error"),
+        pytest.param(
+            NotFoundException(message="Index 'test-env-index' not found", status_code=404, error_code="NOT_FOUND"),
+            id="404-index-not-found",
+        ),
+    ],
+)
+async def test_query_genuine_failures_still_raise(mock_pinecone, genuine_error):
+    """C. Real Pinecone query failures still raise VectorStoreQueryError."""
+    store = PineconeVectorStore()
+    mock_pinecone["index"].query.side_effect = genuine_error
+
+    with pytest.raises(VectorStoreQueryError, match="Failed to query"):
+        await store.query(query_embedding=[0.1, 0.2, 0.3], top_k=5)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "auth_error",
+    [
+        pytest.param(UnauthorizedException(message="Invalid API key", status_code=401), id="401-unauthorized"),
+        pytest.param(ForbiddenException(message="Forbidden", status_code=403), id="403-forbidden"),
+        # Even when the wording mentions a namespace, a non-404 must never be
+        # mistaken for a missing namespace.
+        pytest.param(
+            UnauthorizedException(message="No access to namespace 'default'", status_code=401),
+            id="401-mentioning-namespace",
+        ),
+        pytest.param(
+            ForbiddenException(message="Namespace quota exceeded for this project", status_code=403),
+            id="403-mentioning-namespace",
+        ),
+    ],
+)
+async def test_auth_failures_are_not_treated_as_missing_namespace(mock_pinecone, auth_error):
+    """D. Authentication/permission failures must raise, never be swallowed as 'namespace missing'."""
+    store = PineconeVectorStore()
+
+    mock_pinecone["index"].delete.side_effect = auth_error
+    with pytest.raises(VectorStoreDeleteError, match="Failed to delete"):
+        await store.delete(document_id="doc-789")
+
+    mock_pinecone["index"].query.side_effect = auth_error
+    with pytest.raises(VectorStoreQueryError, match="Failed to query"):
+        await store.query(query_embedding=[0.1, 0.2, 0.3], top_k=5)
+
+
+@pytest.mark.anyio
+async def test_upsert_namespace_errors_are_never_swallowed(mock_pinecone):
+    """Upsert creates the namespace, so any 404 there is genuine and must raise."""
+    store = PineconeVectorStore()
+    mock_pinecone["index"].upsert.side_effect = namespace_not_found_error()
+
+    with pytest.raises(VectorStoreUpsertError, match="Failed to upsert"):
+        await store.upsert(make_embedding_result(doc_id="doc-123", count=2))
+
+
+@pytest.mark.parametrize(
+    "exc, expected",
+    [
+        # Recognised: a 404 that genuinely concerns a namespace.
+        pytest.param(namespace_not_found_error(), True, id="404-namespace-not-found"),
+        pytest.param(
+            NotFoundException(message="Not found", status_code=404, error_code="NAMESPACE_NOT_FOUND"),
+            True,
+            id="404-namespace-error-code",
+        ),
+        pytest.param(
+            NotFoundException(
+                message="Not found",
+                status_code=404,
+                body={"error": {"message": "Namespace 'default' not found"}},
+            ),
+            True,
+            id="404-namespace-in-body",
+        ),
+        # Rejected: other 404s, other statuses, and non-SDK errors.
+        pytest.param(
+            NotFoundException(message="Index 'foo' not found", status_code=404), False, id="404-index"
+        ),
+        pytest.param(
+            NotFoundException(message="Collection not found", status_code=404), False, id="404-collection"
+        ),
+        pytest.param(UnauthorizedException(message="Invalid API key", status_code=401), False, id="401"),
+        pytest.param(ForbiddenException(message="Forbidden", status_code=403), False, id="403"),
+        pytest.param(ServiceException(message="Server error", status_code=500), False, id="500"),
+        pytest.param(
+            PineconeApiException(message="namespace malformed", status_code=400), False, id="400-mentions-namespace"
+        ),
+        pytest.param(ConnectionError("connection refused"), False, id="connection-error"),
+        pytest.param(TimeoutError("timed out"), False, id="timeout"),
+        # A bare Exception carrying the text must not qualify: without a Pinecone
+        # status code there is no evidence this came from Pinecone at all.
+        pytest.param(Exception("Namespace not found"), False, id="plain-exception-with-text"),
+    ],
+)
+def test_is_namespace_not_found_error_classification(exc, expected):
+    """The private classifier is conservative: only true Pinecone namespace 404s match."""
+    assert _is_namespace_not_found_error(exc) is expected
 
 
 @pytest.mark.anyio

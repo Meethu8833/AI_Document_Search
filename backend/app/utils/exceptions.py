@@ -66,7 +66,16 @@ class EmbeddingError(Exception):
 
 
 class MissingAPIKeyError(EmbeddingError):
-    """Raised when the OpenAI API key is missing or empty."""
+    """Raised when a required provider API key is missing or empty.
+
+    No longer used by the embedding path, which now runs a local
+    Sentence Transformers model and needs no API key.
+    """
+    pass
+
+
+class EmbeddingModelLoadError(EmbeddingError):
+    """Raised when the local embedding model cannot be imported, downloaded, or loaded."""
     pass
 
 
@@ -247,7 +256,27 @@ class ChatTransientError(ChatProviderError):
 
 class ChatInvalidResponseError(ChatProviderError):
     """Raised when the chat provider returns an empty or invalid response structure."""
-    pass# =====================================================================
+    pass
+
+
+class ChatServerUnavailableError(ChatTransientError):
+    """Raised when a self-hosted chat server (e.g. Ollama) cannot be reached.
+
+    A transient error: the server may simply not be started yet. The message is
+    operator-actionable and contains no secrets, so it is surfaced to the caller.
+    """
+    pass
+
+
+class ChatModelNotFoundError(ChatProviderError):
+    """Raised when the configured chat model is not installed on the provider.
+
+    Non-transient: retrying cannot help until the model is pulled locally.
+    """
+    pass
+
+
+# =====================================================================
 # INGESTION PIPELINE EXCEPTIONS
 # =====================================================================
 
@@ -275,4 +304,95 @@ class EmbeddingIngestionError(IngestionError):
 
 class VectorStoreIngestionError(IngestionError):
     """Raised when upserting embeddings to the vector store fails."""
+    pass
+
+
+# =====================================================================
+# DOCUMENT CATALOG EXCEPTIONS
+# =====================================================================
+
+class DocumentCatalogError(Exception):
+    """Base domain exception for document catalog persistence operations."""
+
+    def __init__(self, message: str):
+        self.message = message
+        super().__init__(message)
+
+
+class DocumentCatalogWriteError(DocumentCatalogError):
+    """Raised when a catalog entry cannot be written to disk.
+
+    Callers that have already completed ingestion should treat this as a
+    non-fatal metadata failure: the document is searchable regardless.
+    """
+    pass
+
+
+class DocumentCatalogNotFoundError(DocumentCatalogError):
+    """Raised when no catalog entry exists for the requested document ID."""
+    pass
+
+
+class DocumentCatalogCorruptError(DocumentCatalogError):
+    """Raised when a catalog file exists but is unreadable or not a valid entry.
+
+    Distinct from "not found" so corrupt metadata is never mistaken for a
+    missing document, nor silently accepted as a valid one.
+    """
+    pass
+
+
+# =====================================================================
+# AUTHENTICATION EXCEPTIONS
+# =====================================================================
+
+class AuthError(Exception):
+    """Base domain exception for user authentication operations.
+
+    Named ``AuthError`` rather than ``AuthenticationError`` to avoid confusion
+    with ``ChatAuthenticationError``, which is about the *chat provider's*
+    credentials and is unrelated to end-user accounts.
+    """
+
+    def __init__(self, message: str):
+        self.message = message
+        super().__init__(message)
+
+
+class EmailAlreadyRegisteredError(AuthError):
+    """Raised when registering an email address that already has an account.
+
+    Only ever raised by registration. Login must not distinguish a known from an
+    unknown address, so it raises ``InvalidCredentialsError`` in both cases.
+    """
+    pass
+
+
+class InvalidCredentialsError(AuthError):
+    """Raised when an email/password pair does not authenticate.
+
+    Deliberately one exception for "no such user" and "wrong password". Splitting
+    them would let an unauthenticated caller enumerate registered addresses by
+    watching which error comes back.
+    """
+    pass
+
+
+class InvalidTokenError(AuthError):
+    """Raised when an access token is missing, malformed, expired, or unverifiable.
+
+    Also raised when a well-formed token names a user who no longer exists or
+    whose account is inactive: from the client's perspective the token simply
+    does not authenticate anyone, and saying more would confirm which user ids
+    are real.
+    """
+    pass
+
+
+class PasswordHashingError(AuthError):
+    """Raised when the password hashing backend fails.
+
+    A server-side fault, not a credential problem — mapped to 500 rather than
+    401 so a failing hasher is never mistaken for a wrong password.
+    """
     pass

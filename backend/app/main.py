@@ -12,7 +12,13 @@ from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
 
 from app.api.v1.router import api_router
+from app.core.config import ConfigurationError
 from app.utils.exceptions import (
+    AuthError,
+    EmailAlreadyRegisteredError,
+    InvalidCredentialsError,
+    InvalidTokenError,
+    PasswordHashingError,
     DocumentUploadError,
     FileSizeLimitExceededException,
     InvalidFileException,
@@ -23,6 +29,8 @@ from app.utils.exceptions import (
     ChatAuthenticationError,
     ChatRateLimitError,
     ChatTransientError,
+    ChatServerUnavailableError,
+    ChatModelNotFoundError,
     ChatInvalidResponseError,
     ChatProviderError,
     IngestionError,
@@ -171,6 +179,40 @@ async def chat_rate_limit_handler(request: Request, exc: ChatRateLimitError) -> 
     )
 
 
+@app.exception_handler(ChatServerUnavailableError)
+async def chat_server_unavailable_handler(request: Request, exc: ChatServerUnavailableError) -> JSONResponse:
+    """Handle an unreachable self-hosted chat server (e.g. Ollama not started).
+
+    The message is surfaced verbatim: it is operator-actionable and carries no
+    credentials, only the configured base URL.
+    """
+    logger.error("Chat provider server unreachable: %s", exc.message)
+    return JSONResponse(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        content={
+            "success": False,
+            "message": exc.message
+        }
+    )
+
+
+@app.exception_handler(ChatModelNotFoundError)
+async def chat_model_not_found_handler(request: Request, exc: ChatModelNotFoundError) -> JSONResponse:
+    """Handle a chat model that is not installed on the provider.
+
+    Surfaced verbatim so the operator sees which model tag to pull. Non-transient,
+    so it is reported as a gateway configuration failure rather than a retryable one.
+    """
+    logger.error("Chat model not installed: %s", exc.message)
+    return JSONResponse(
+        status_code=status.HTTP_502_BAD_GATEWAY,
+        content={
+            "success": False,
+            "message": exc.message
+        }
+    )
+
+
 @app.exception_handler(ChatTransientError)
 async def chat_transient_handler(request: Request, exc: ChatTransientError) -> JSONResponse:
     """Handle transient provider failures (timeouts, network, connection)."""
@@ -251,7 +293,7 @@ async def chunking_ingestion_error_handler(request: Request, exc: ChunkingIngest
 
 @app.exception_handler(EmbeddingIngestionError)
 async def embedding_ingestion_error_handler(request: Request, exc: EmbeddingIngestionError) -> JSONResponse:
-    """Handle OpenAI embedding generation errors during ingestion."""
+    """Handle local embedding model generation errors during ingestion."""
     logger.error("Embedding Ingestion failure: %s", exc.message)
     return JSONResponse(
         status_code=status.HTTP_502_BAD_GATEWAY,
@@ -284,6 +326,108 @@ async def ingestion_error_handler(request: Request, exc: IngestionError) -> JSON
         content={
             "success": False,
             "message": "An unexpected error occurred during document ingestion."
+        }
+    )
+
+
+@app.exception_handler(EmailAlreadyRegisteredError)
+async def email_already_registered_handler(request: Request, exc: EmailAlreadyRegisteredError) -> JSONResponse:
+    """Handle registration of an email address that already has an account.
+
+    409 Conflict: the request is well-formed, but it conflicts with the current
+    state of the resource. The email itself is never echoed back into the log.
+    """
+    logger.info("Registration conflict: email already registered")
+    return JSONResponse(
+        status_code=status.HTTP_409_CONFLICT,
+        content={
+            "success": False,
+            "message": exc.message
+        }
+    )
+
+
+@app.exception_handler(InvalidCredentialsError)
+async def invalid_credentials_handler(request: Request, exc: InvalidCredentialsError) -> JSONResponse:
+    """Handle a failed login.
+
+    The message is fixed rather than taken from the exception, so a future
+    caller cannot make this response reveal whether the address exists, whether
+    the password was wrong, or whether the account is deactivated.
+    """
+    logger.info("Login rejected: invalid credentials")
+    return JSONResponse(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        content={
+            "success": False,
+            "message": "Incorrect email or password."
+        },
+        headers={"WWW-Authenticate": "Bearer"}
+    )
+
+
+@app.exception_handler(InvalidTokenError)
+async def invalid_token_handler(request: Request, exc: InvalidTokenError) -> JSONResponse:
+    """Handle a missing, malformed, expired or unresolvable access token.
+
+    Every cause collapses to the same 401 body. Distinguishing them would tell
+    an unauthenticated caller which user ids are real and when tokens expire.
+    """
+    logger.info("Request rejected: invalid or missing access token")
+    return JSONResponse(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        content={
+            "success": False,
+            "message": "Could not validate credentials."
+        },
+        headers={"WWW-Authenticate": "Bearer"}
+    )
+
+
+@app.exception_handler(PasswordHashingError)
+async def password_hashing_error_handler(request: Request, exc: PasswordHashingError) -> JSONResponse:
+    """Handle a failure of the password hashing backend.
+
+    A server fault, so 500 — never 401. Reporting a broken hasher as bad
+    credentials would send the user off changing a password that was fine.
+    """
+    logger.error("Password hashing backend failure: %s", exc.message)
+    return JSONResponse(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        content={
+            "success": False,
+            "message": "An unexpected error occurred while processing credentials."
+        }
+    )
+
+
+@app.exception_handler(AuthError)
+async def auth_error_handler(request: Request, exc: AuthError) -> JSONResponse:
+    """Catch-all fallback handler for authentication domain errors."""
+    logger.error("Authentication service unhandled domain exception: %s", exc.message)
+    return JSONResponse(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        content={
+            "success": False,
+            "message": "An unexpected error occurred during authentication."
+        }
+    )
+
+
+@app.exception_handler(ConfigurationError)
+async def configuration_error_handler(request: Request, exc: ConfigurationError) -> JSONResponse:
+    """Handle missing or invalid authentication configuration.
+
+    Deployment is misconfigured, not the request. The response is deliberately
+    generic: the exception's message names the offending variables, which is
+    useful in the server log and is not something to hand to a client.
+    """
+    logger.error("Authentication configuration error: %s", exc)
+    return JSONResponse(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        content={
+            "success": False,
+            "message": "The authentication service is not configured correctly."
         }
     )
 

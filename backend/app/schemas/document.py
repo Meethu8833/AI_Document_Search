@@ -3,6 +3,8 @@
 Defines the data transfer objects (DTOs) and request/response structures.
 """
 
+from datetime import datetime
+
 from pydantic import BaseModel, ConfigDict, Field
 
 
@@ -117,9 +119,45 @@ class IngestionResult(BaseModel):
                 "chunk_count": 61,
                 "embedding_count": 61,
                 "vector_count": 61,
-                "embedding_model": "text-embedding-3-small",
-                "embedding_dimension": 1536,
+                "embedding_model": "BAAI/bge-small-en-v1.5",
+                "embedding_dimension": 384,
                 "duration_ms": 4280.5
+            }
+        }
+    )
+
+
+class DocumentCatalogEntry(IngestionResult):
+    """Schema representing one document as persisted in the on-disk catalog.
+
+    Extends IngestionResult rather than restating its fields, so the persisted
+    record is by construction the exact set of values ingestion produced, plus
+    the moment the entry was written. IngestionResult itself is untouched, so
+    the upload endpoint's response contract is unaffected.
+    """
+
+    created_at: datetime = Field(
+        ...,
+        description="UTC timestamp (ISO 8601 with offset) when the catalog entry was written"
+    )
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "success": True,
+                "document_id": "4ef0f56b-acde-4f11-b8de-acde48001122",
+                "filename": "artificial_intelligence_guide.pdf",
+                "status": "completed",
+                "page_count": 25,
+                "non_empty_page_count": 24,
+                "character_count": 48231,
+                "chunk_count": 61,
+                "embedding_count": 61,
+                "vector_count": 61,
+                "embedding_model": "BAAI/bge-small-en-v1.5",
+                "embedding_dimension": 384,
+                "duration_ms": 4280.5,
+                "created_at": "2026-01-15T09:31:22.481920+00:00"
             }
         }
     )

@@ -3,7 +3,11 @@
 This service is decoupled from the vector storage layer (e.g., Pinecone),
 focusing solely on turning text chunks into vector embeddings. It uses
 an abstract provider design to support multiple embedding models/providers in the future,
-with robust error handling, batching, and retry logic.
+with robust error handling and batching.
+
+Embeddings are generated **locally** with a Sentence Transformers model
+(default: ``BAAI/bge-small-en-v1.5``, 384 dimensions). No embedding provider
+API key is required and no embedding request leaves the machine.
 """
 
 import abc
@@ -14,21 +18,11 @@ import time
 from typing import List, Union, Any
 from pydantic import BaseModel, Field
 
-# Import OpenAI client
-import openai
-from openai import AsyncOpenAI
-
 # Import pipeline exceptions
 from app.utils.exceptions import (
-    MissingAPIKeyError,
     EmptyChunkListError,
-    OpenAIAPIError,
-    EmbeddingNetworkError,
+    EmbeddingModelLoadError,
     InvalidEmbeddingResponseError,
-    EmbeddingTransientError,
-    EmbeddingRateLimitError,
-    EmbeddingTimeoutError,
-    EmbeddingServerError,
 )
 
 # Import chunk schemas if available
@@ -88,14 +82,14 @@ class EmbeddingResult(BaseModel):
 
 class EmbeddingProvider(abc.ABC):
     """Abstract Base Class representing an embedding provider.
-    
-    Decouples the core EmbeddingService from specific vendor SDKs
-    (such as OpenAI, Cohere, Google Gemini, Ollama, etc.).
+
+    Decouples the core EmbeddingService from specific model runtimes
+    (such as Sentence Transformers, Cohere, Google Gemini, Ollama, etc.).
     """
 
     @abc.abstractmethod
     async def generate_embeddings(self, texts: List[str]) -> List[List[float]]:
-        """Generate embeddings for a list of input texts.
+        """Generate embeddings for a list of input texts (documents/passages).
 
         Args:
             texts: A list of text strings to embed.
@@ -105,9 +99,17 @@ class EmbeddingProvider(abc.ABC):
 
         Raises:
             EmbeddingError: For general errors during generation.
-            EmbeddingTransientError: For transient failures (rate limits, timeouts).
         """
         pass
+
+    async def generate_query_embeddings(self, texts: List[str]) -> List[List[float]]:
+        """Generate embeddings for search queries.
+
+        Defaults to :meth:`generate_embeddings`. Asymmetric retrieval models
+        (such as the BGE family) override this to apply their query instruction
+        prefix, which is required for correct query/passage similarity.
+        """
+        return await self.generate_embeddings(texts)
 
     @property
     @abc.abstractmethod
@@ -116,128 +118,158 @@ class EmbeddingProvider(abc.ABC):
         pass
 
 
-class OpenAIEmbeddingProvider(EmbeddingProvider):
-    """Concrete embedding provider implementing the OpenAI Embeddings API.
-    
-    Supports transient failure retrying with exponential backoff.
+DEFAULT_EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
+
+# BGE models are asymmetric: queries must carry this instruction prefix while
+# passages are embedded raw. See the BAAI/bge-small-en-v1.5 model card.
+DEFAULT_QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
+
+
+def _encoder_dimension(encoder: Any) -> int | None:
+    """Reads a SentenceTransformer's output dimension across library versions.
+
+    sentence-transformers >= 5.x renamed `get_sentence_embedding_dimension`
+    to `get_embedding_dimension`; both names are supported here.
+    """
+    for attr in ("get_embedding_dimension", "get_sentence_embedding_dimension"):
+        getter = getattr(encoder, attr, None)
+        if callable(getter):
+            return getter()
+    return None
+
+
+class SentenceTransformerEmbeddingProvider(EmbeddingProvider):
+    """Concrete embedding provider running a Sentence Transformers model locally.
+
+    The model (default ``BAAI/bge-small-en-v1.5``, 384 dimensions) is downloaded
+    once to the local HuggingFace cache and then executed in-process, so no API
+    key, network call, or rate limit applies.
+
+    The model is loaded lazily on first use so that constructing the provider
+    (for example at FastAPI dependency wiring time, or in unit tests) never
+    triggers a download.
+
+    Inference is synchronous CPU/GPU work, so every call is dispatched to a
+    worker thread via :func:`asyncio.to_thread` to keep the event loop free.
     """
 
     def __init__(
         self,
-        api_key: str | None = None,
         model: str | None = None,
-        max_retries: int = 3,
-        backoff_factor: float = 2.0,
+        device: str | None = None,
+        normalize_embeddings: bool = True,
+        encode_batch_size: int = 32,
+        query_prefix: str | None = None,
     ) -> None:
-        """Initializes the OpenAI provider.
+        """Initializes the local Sentence Transformers provider.
 
         Args:
-            api_key: The OpenAI API key. Defaults to OPENAI_API_KEY environment variable.
-            model: The OpenAI embedding model to use. Defaults to OPENAI_EMBEDDING_MODEL env or text-embedding-3-small.
-            max_retries: Max number of retries for transient errors.
-            backoff_factor: Exponential backoff factor (multiplier for sleep durations).
+            model: Model id or local path. Defaults to EMBEDDING_MODEL env or BAAI/bge-small-en-v1.5.
+            device: Torch device ('cpu', 'cuda', ...). Defaults to EMBEDDING_DEVICE env,
+                otherwise sentence-transformers auto-detects.
+            normalize_embeddings: L2-normalize output vectors so cosine similarity equals dot product.
+            encode_batch_size: Micro-batch size used inside a single ``encode`` call.
+            query_prefix: Instruction prefix prepended to search queries. Defaults to
+                EMBEDDING_QUERY_PREFIX env, otherwise the BGE retrieval prefix.
+                Pass an empty string to disable.
         """
-        self._api_key = api_key or os.getenv("OPENAI_API_KEY")
-        if not self._api_key or self._api_key == "your_openai_key":
-            # "your_openai_key" is the placeholder in .env, treat as missing key
-            raise MissingAPIKeyError("OpenAI API key is missing or empty.")
+        self._model = model or os.getenv("EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL)
+        self._device = device or os.getenv("EMBEDDING_DEVICE") or None
+        self.normalize_embeddings = normalize_embeddings
+        self.encode_batch_size = encode_batch_size if encode_batch_size and encode_batch_size > 0 else 32
 
-        self._model = model or os.getenv("OPENAI_EMBEDDING_MODEL", "text-embedding-3-small")
-        self.max_retries = max_retries
-        self.backoff_factor = backoff_factor
+        if query_prefix is None:
+            env_prefix = os.getenv("EMBEDDING_QUERY_PREFIX")
+            query_prefix = DEFAULT_QUERY_PREFIX if env_prefix is None else env_prefix
+        self.query_prefix = query_prefix
 
-        # Initialize the AsyncOpenAI client
-        self.client = AsyncOpenAI(api_key=self._api_key)
+        # Populated lazily by _ensure_model(); guarded so concurrent requests load once.
+        self._encoder: Any = None
+        self._load_lock = asyncio.Lock()
 
     @property
     def model_name(self) -> str:
         return self._model
 
-    async def generate_embeddings(self, texts: List[str]) -> List[List[float]]:
-        """Sends batch of texts to OpenAI with exponential backoff for transient failures."""
-        attempt = 0
-        while True:
-            try:
-                response = await self.client.embeddings.create(
-                    input=texts,
-                    model=self._model
+    @property
+    def embedding_dimension(self) -> int | None:
+        """Dimension reported by the loaded model, or None if not loaded yet."""
+        if self._encoder is None:
+            return None
+        return _encoder_dimension(self._encoder)
+
+    def _load_model(self) -> Any:
+        """Synchronously constructs the SentenceTransformer (import is deferred by design).
+
+        The sentence_transformers/torch import is intentionally kept inside this
+        method: it costs seconds and hundreds of MB, and must not be paid by
+        modules that merely import this file.
+        """
+        try:
+            from sentence_transformers import SentenceTransformer
+        except ImportError as err:
+            raise EmbeddingModelLoadError(
+                "sentence-transformers is not installed. Install it with "
+                "'pip install sentence-transformers torch'."
+            ) from err
+
+        try:
+            return SentenceTransformer(self._model, device=self._device)
+        except Exception as err:
+            raise EmbeddingModelLoadError(
+                f"Failed to load local embedding model '{self._model}': {str(err)}"
+            ) from err
+
+    async def _ensure_model(self) -> Any:
+        """Returns the loaded model, loading it off the event loop on first use."""
+        if self._encoder is not None:
+            return self._encoder
+
+        async with self._load_lock:
+            # Re-check: another coroutine may have loaded it while we waited.
+            if self._encoder is None:
+                load_start = time.perf_counter()
+                encoder = await asyncio.to_thread(self._load_model)
+                self._encoder = encoder
+                logger.info(
+                    "Local embedding model loaded | model=%s | dimension=%s | device=%s | load_time=%.2fs",
+                    self._model,
+                    _encoder_dimension(encoder),
+                    self._device or "auto",
+                    time.perf_counter() - load_start,
                 )
-                
-                if not response or not response.data:
-                    raise InvalidEmbeddingResponseError("OpenAI returned an empty or invalid response.")
-                
-                # Sort response items by index to guarantee correct text ordering mapping
-                sorted_data = sorted(response.data, key=lambda x: x.index)
-                return [item.embedding for item in sorted_data]
+        return self._encoder
 
-            except openai.APIConnectionError as err:
-                # Network / connection issues
-                exc = EmbeddingNetworkError(f"Network error communicating with OpenAI: {str(err)}")
-                await self._handle_transient_error(exc, attempt)
-                attempt += 1
-
-            except openai.APITimeoutError as err:
-                # Timeout issues
-                exc = EmbeddingTimeoutError(f"OpenAI API request timed out: {str(err)}")
-                await self._handle_transient_error(exc, attempt)
-                attempt += 1
-
-            except openai.RateLimitError as err:
-                # HTTP 429 Rate Limits
-                exc = EmbeddingRateLimitError(f"OpenAI rate limit hit: {str(err)}")
-                await self._handle_transient_error(exc, attempt)
-                attempt += 1
-
-            except openai.InternalServerError as err:
-                # HTTP 5xx Server Errors
-                exc = EmbeddingServerError(f"OpenAI server error: {str(err)}")
-                await self._handle_transient_error(exc, attempt)
-                attempt += 1
-
-            except openai.APIStatusError as err:
-                # General HTTP status errors
-                if err.status_code == 429:
-                    exc = EmbeddingRateLimitError(f"OpenAI rate limit hit (429): {str(err)}")
-                    await self._handle_transient_error(exc, attempt)
-                    attempt += 1
-                elif err.status_code >= 500:
-                    exc = EmbeddingServerError(f"OpenAI server error ({err.status_code}): {str(err)}")
-                    await self._handle_transient_error(exc, attempt)
-                    attempt += 1
-                else:
-                    # Non-transient client status error (e.g. 401 Unauthorized, 400 Bad Request)
-                    logger.error("Non-transient OpenAI API status error (%d): %s", err.status_code, err.message)
-                    raise OpenAIAPIError(f"OpenAI API error: {err.message}") from err
-
-            except openai.APIError as err:
-                # Catch-all for other OpenAI-specific exceptions
-                logger.error("OpenAI API exception: %s", str(err))
-                raise OpenAIAPIError(f"OpenAI API error: {str(err)}") from err
-
-            except Exception as err:
-                # Catch unexpected/unknown errors
-                logger.error("Unexpected error in OpenAI provider: %s", str(err))
-                raise InvalidEmbeddingResponseError(f"Failed to generate embeddings: {str(err)}") from err
-
-    async def _handle_transient_error(self, exc: EmbeddingTransientError, attempt: int) -> None:
-        """Determines if a transient exception can be retried and applies exponential backoff."""
-        if attempt >= self.max_retries:
-            logger.error("Embedding generation failed: Max retries (%d) reached.", self.max_retries)
-            raise exc
-
-        # Calculate backoff delay: backoff_factor^(attempt)
-        # Attempt 0 -> delay = backoff_factor^0 = 1.0s (default)
-        # Attempt 1 -> delay = backoff_factor^1 = 2.0s
-        # Attempt 2 -> delay = backoff_factor^2 = 4.0s
-        delay = self.backoff_factor ** attempt
-        logger.warning(
-            "Transient error encountered: %s. Retrying attempt %d/%d in %.2fs...",
-            exc.__class__.__name__,
-            attempt + 1,
-            self.max_retries,
-            delay
+    def _encode(self, encoder: Any, texts: List[str]) -> List[List[float]]:
+        """Runs blocking model inference and converts the output to plain float lists."""
+        vectors = encoder.encode(
+            texts,
+            batch_size=self.encode_batch_size,
+            normalize_embeddings=self.normalize_embeddings,
+            convert_to_numpy=True,
+            show_progress_bar=False,
         )
-        await asyncio.sleep(delay)
+        return [[float(v) for v in vector] for vector in vectors]
+
+    async def generate_embeddings(self, texts: List[str]) -> List[List[float]]:
+        """Embeds a batch of passages locally, without blocking the event loop."""
+        if not texts:
+            return []
+
+        encoder = await self._ensure_model()
+        try:
+            return await asyncio.to_thread(self._encode, encoder, texts)
+        except Exception as err:
+            logger.error("Local embedding generation failed: %s", str(err))
+            raise InvalidEmbeddingResponseError(
+                f"Failed to generate embeddings with '{self._model}': {str(err)}"
+            ) from err
+
+    async def generate_query_embeddings(self, texts: List[str]) -> List[List[float]]:
+        """Embeds search queries, applying the model's retrieval instruction prefix."""
+        if self.query_prefix:
+            texts = [f"{self.query_prefix}{text}" for text in texts]
+        return await self.generate_embeddings(texts)
 
 
 # =====================================================================
@@ -255,21 +287,20 @@ class EmbeddingService:
     def __init__(
         self,
         provider: EmbeddingProvider | None = None,
-        api_key: str | None = None,
         model: str | None = None,
         batch_size: int | None = None,
     ) -> None:
         """Initializes the EmbeddingService.
 
         Args:
-            provider: Custom implementation of EmbeddingProvider. Defaults to OpenAIEmbeddingProvider.
-            api_key: OpenAI API key (if using default provider).
+            provider: Custom implementation of EmbeddingProvider.
+                Defaults to SentenceTransformerEmbeddingProvider (local model).
             model: Model identifier name (if using default provider).
-            batch_size: Chunks batch size per API call. Defaults to EMBEDDING_BATCH_SIZE env or 100.
+            batch_size: Chunks batch size per provider call. Defaults to EMBEDDING_BATCH_SIZE env or 100.
         """
-        # If no provider is given, instantiate the default OpenAI provider
+        # If no provider is given, instantiate the default local provider
         if provider is None:
-            self.provider = OpenAIEmbeddingProvider(api_key=api_key, model=model)
+            self.provider = SentenceTransformerEmbeddingProvider(model=model)
         else:
             self.provider = provider
 
@@ -289,10 +320,10 @@ class EmbeddingService:
         """Generates embeddings for all chunks in the given ChunkingResult.
 
         Batching:
-        API calls are batched (size configured by `self.batch_size`) to avoid:
-        1. Roundtrip network overhead: Sending 100 texts in 1 HTTP call is 100x faster than 100 separate requests.
-        2. API rate limit exhaustion: Groups items to conserve requests-per-minute limits.
-        3. Efficient CPU/GPU utilization: Minimizes OpenAI API server latency via internal parallelization.
+        Provider calls are batched (size configured by `self.batch_size`) to avoid:
+        1. Per-call overhead: One call with 100 texts is far cheaper than 100 separate calls.
+        2. Unbounded memory growth: Caps how many texts are held in the provider at once.
+        3. Efficient CPU/GPU utilization: Lets the local model vectorize a whole batch per forward pass.
 
         Args:
             chunking_result: The chunking output object or dictionary.
@@ -480,6 +511,9 @@ class EmbeddingService:
     ) -> List[float]:
         """Generates a vector embedding for a single user query string.
 
+        Routed through the provider's query path so asymmetric retrieval models
+        (e.g. BGE) can apply their query instruction prefix.
+
         Args:
             text: The query text string to embed.
 
@@ -494,7 +528,7 @@ class EmbeddingService:
             raise EmptyChunkListError("The query text is empty or whitespace-only.")
 
         try:
-            vectors = await self.provider.generate_embeddings([text])
+            vectors = await self.provider.generate_query_embeddings([text])
             if not vectors or len(vectors) == 0:
                 raise InvalidEmbeddingResponseError("No embedding vector returned for the query.")
             return vectors[0]

@@ -8,14 +8,16 @@ and HTTP mapping for ingestion failures using mocked dependencies.
 import io
 import uuid
 import os
+from pathlib import Path
+
 import pytest
 from unittest.mock import AsyncMock
 from fastapi.testclient import TestClient
 
 # Set up PYTHONPATH automatically when running pytest
 from app.main import app
-from app.services.upload_service import MAX_FILE_SIZE
-from app.api.dependencies import get_ingestion_service
+from app.services.upload_service import MAX_FILE_SIZE, UploadService
+from app.api.dependencies import get_ingestion_service, get_upload_service
 from app.schemas.document import IngestionResult
 from app.utils.exceptions import (
     PDFIngestionError,
@@ -26,6 +28,23 @@ from app.utils.exceptions import (
 )
 
 client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def isolated_upload_dir(tmp_path):
+    """Points the upload endpoint at a per-test temporary directory.
+
+    Overrides the ``get_upload_service`` provider the endpoint depends on,
+    supplying an UploadService built with the constructor's existing
+    ``upload_dir`` argument. No production code or default is changed, and each
+    test gets its own ``tmp_path``, so no test ever writes into
+    backend/app/uploads/.
+    """
+    upload_dir = tmp_path / "uploads"
+    app.dependency_overrides[get_upload_service] = lambda: UploadService(upload_dir=upload_dir)
+    yield upload_dir
+    # Pop only this key: the sibling fixture manages its own override.
+    app.dependency_overrides.pop(get_upload_service, None)
 
 
 @pytest.fixture(autouse=True)
@@ -79,7 +98,7 @@ def test_upload_valid_pdf(mock_ingestion_service):
         chunk_count=5,
         embedding_count=5,
         vector_count=5,
-        embedding_model="text-embedding-3-small",
+        embedding_model="BAAI/bge-small-en-v1.5",
         embedding_dimension=1536,
         duration_ms=250.0
     )
@@ -100,7 +119,7 @@ def test_upload_valid_pdf(mock_ingestion_service):
     assert data["chunk_count"] == 5
     assert data["embedding_count"] == 5
     assert data["vector_count"] == 5
-    assert data["embedding_model"] == "text-embedding-3-small"
+    assert data["embedding_model"] == "BAAI/bge-small-en-v1.5"
     assert data["embedding_dimension"] == 1536
     assert data["duration_ms"] == 250.0
 
@@ -176,14 +195,15 @@ def test_upload_oversized_file():
     assert "exceeds the maximum allowed limit of 20 MB" in data["message"]
 
 
-def test_upload_empty_filename():
+def test_upload_empty_filename(tmp_path):
     """Verify upload is rejected when filename is empty."""
     import asyncio
     from fastapi import UploadFile
-    from app.services.upload_service import UploadService
     from app.utils.exceptions import InvalidFileException
-    
-    service = UploadService()
+
+    # Constructed with a temporary directory so the test never creates or
+    # touches backend/app/uploads/. Assertions below are unchanged.
+    service = UploadService(upload_dir=tmp_path / "uploads")
     # Create an UploadFile manually with empty filename
     mock_file = UploadFile(
         file=io.BytesIO(b"%PDF-1.4\n..."),
@@ -274,3 +294,344 @@ def test_endpoint_architectural_imports():
     assert "from openai" not in docs_code
     assert "import pinecone" not in docs_code
     assert "from pinecone" not in docs_code
+
+
+# =====================================================================
+# UPLOAD DIRECTORY ISOLATION
+# =====================================================================
+
+def test_upload_service_accepts_injected_directory(tmp_path):
+    """Verify UploadService honors an injected upload directory and creates it."""
+    target = tmp_path / "nested" / "uploads"
+    service = UploadService(upload_dir=target)
+
+    assert service.upload_dir == target
+    assert target.is_dir()
+
+
+def test_upload_service_default_directory_is_unchanged(tmp_path):
+    """Verify the production default still resolves to backend/app/uploads/.
+
+    Derived from the module location rather than a hard-coded absolute path,
+    so the assertion holds on any machine.
+    """
+    import app.services.upload_service as upload_module
+
+    expected = Path(upload_module.__file__).resolve().parent.parent / "uploads"
+
+    service = UploadService()
+    assert service.upload_dir == expected
+    assert service.upload_dir.name == "uploads"
+    # Explicitly confirm the default is NOT the test's temporary directory.
+    assert tmp_path not in service.upload_dir.parents
+
+
+def test_uploaded_file_is_written_to_the_isolated_directory(
+    mock_ingestion_service, isolated_upload_dir
+):
+    """Verify a successful upload lands in the per-test directory, not app/uploads/."""
+    mock_ingestion_service.ingest.return_value = IngestionResult(
+        success=True,
+        document_id=str(uuid.uuid4()),
+        filename="isolated.pdf",
+        status="completed",
+        page_count=1,
+        non_empty_page_count=1,
+        character_count=10,
+        chunk_count=1,
+        embedding_count=1,
+        vector_count=1,
+        embedding_model="BAAI/bge-small-en-v1.5",
+        embedding_dimension=384,
+        duration_ms=1.0
+    )
+
+    pdf_content = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj"
+    response = client.post(
+        "/api/v1/documents/upload",
+        files={"file": ("isolated.pdf", pdf_content, "application/pdf")}
+    )
+
+    assert response.status_code == 201
+
+    # Exactly one file was written, and it landed in the temporary directory.
+    written = list(isolated_upload_dir.glob("*.pdf"))
+    assert len(written) == 1
+    assert written[0].read_bytes() == pdf_content
+
+    # The path handed to the ingestion pipeline points at the temporary directory.
+    passed_path = Path(mock_ingestion_service.ingest.call_args[1]["file_path"])
+    assert passed_path.parent == isolated_upload_dir
+    assert passed_path.name == written[0].name
+
+
+def test_real_upload_directory_is_untouched_by_uploads(mock_ingestion_service):
+    """Verify an upload through the test client adds nothing to backend/app/uploads/."""
+    import app.services.upload_service as upload_module
+
+    real_dir = Path(upload_module.__file__).resolve().parent.parent / "uploads"
+    before = {p.name for p in real_dir.glob("*.pdf")} if real_dir.exists() else set()
+
+    mock_ingestion_service.ingest.return_value = IngestionResult(
+        success=True,
+        document_id=str(uuid.uuid4()),
+        filename="untouched.pdf",
+        status="completed",
+        page_count=1,
+        non_empty_page_count=1,
+        character_count=10,
+        chunk_count=1,
+        embedding_count=1,
+        vector_count=1,
+        embedding_model="BAAI/bge-small-en-v1.5",
+        embedding_dimension=384,
+        duration_ms=1.0
+    )
+
+    response = client.post(
+        "/api/v1/documents/upload",
+        files={"file": ("untouched.pdf", b"%PDF-1.4\ncontent", "application/pdf")}
+    )
+    assert response.status_code == 201
+
+    after = {p.name for p in real_dir.glob("*.pdf")} if real_dir.exists() else set()
+    assert after == before, f"test run polluted the real upload directory: {after - before}"
+
+
+# =====================================================================
+# DEPENDENCY INJECTION SURFACE (NO INTERNAL ARGS AS REQUEST PARAMETERS)
+# =====================================================================
+
+def get_upload_operation_schema():
+    """Returns the OpenAPI operation object for the upload endpoint."""
+    response = client.get("/openapi.json")
+    assert response.status_code == 200
+    return response.json()["paths"]["/api/v1/documents/upload"]["post"]
+
+
+def test_upload_endpoint_does_not_expose_upload_dir_parameter():
+    """Verify upload_dir is not a client-supplied parameter.
+
+    A bare ``Depends()`` made FastAPI read UploadService.__init__ for the
+    endpoint signature, publishing its ``upload_dir`` argument as a query
+    parameter — which let a caller choose where uploads were written. The
+    endpoint now depends on the get_upload_service provider instead.
+    """
+    operation = get_upload_operation_schema()
+    parameters = operation.get("parameters", [])
+
+    names = [p.get("name") for p in parameters]
+    assert "upload_dir" not in names
+
+    # No internal wiring should be reachable from the request at all.
+    assert parameters == [], f"unexpected request parameters exposed: {parameters}"
+
+
+def test_upload_endpoint_rejects_a_caller_supplied_upload_dir(tmp_path, mock_ingestion_service):
+    """Verify a caller cannot redirect writes by passing upload_dir in the query string."""
+    attacker_dir = tmp_path / "attacker_controlled"
+    attacker_dir.mkdir()
+
+    mock_ingestion_service.ingest.return_value = IngestionResult(
+        success=True,
+        document_id=str(uuid.uuid4()),
+        filename="probe.pdf",
+        status="completed",
+        page_count=1,
+        non_empty_page_count=1,
+        character_count=10,
+        chunk_count=1,
+        embedding_count=1,
+        vector_count=1,
+        embedding_model="BAAI/bge-small-en-v1.5",
+        embedding_dimension=384,
+        duration_ms=1.0
+    )
+
+    response = client.post(
+        "/api/v1/documents/upload",
+        params={"upload_dir": str(attacker_dir)},
+        files={"file": ("probe.pdf", b"%PDF-1.4\nprobe", "application/pdf")}
+    )
+
+    # The query parameter is ignored, not honored: upload still succeeds normally...
+    assert response.status_code == 201
+    # ...and nothing was written to the caller-nominated directory.
+    assert list(attacker_dir.iterdir()) == []
+
+
+def test_upload_endpoint_body_contract_is_unchanged():
+    """Verify the request body is still a single multipart 'file' field."""
+    operation = get_upload_operation_schema()
+
+    content = operation["requestBody"]["content"]
+    assert "multipart/form-data" in content
+
+    schema_ref = content["multipart/form-data"]["schema"]["$ref"]
+    schema_name = schema_ref.rsplit("/", 1)[-1]
+    body_schema = client.get("/openapi.json").json()["components"]["schemas"][schema_name]
+
+    assert list(body_schema["properties"].keys()) == ["file"]
+    assert body_schema["required"] == ["file"]
+    # The success status code and response model are untouched.
+    assert "201" in operation["responses"]
+
+
+def test_upload_service_provider_uses_the_production_default():
+    """Verify the provider constructs UploadService against the real upload directory."""
+    import app.services.upload_service as upload_module
+
+    expected = Path(upload_module.__file__).resolve().parent.parent / "uploads"
+
+    service = get_upload_service()
+    assert isinstance(service, UploadService)
+    assert service.upload_dir == expected
+
+
+def test_upload_service_provider_is_overridable(tmp_path):
+    """Verify the provider remains the documented test-isolation seam."""
+    custom = tmp_path / "override_target"
+    app.dependency_overrides[get_upload_service] = lambda: UploadService(upload_dir=custom)
+    try:
+        assert app.dependency_overrides[get_upload_service]().upload_dir == custom
+    finally:
+        app.dependency_overrides.pop(get_upload_service, None)
+
+
+# =====================================================================
+# GENERIC WRITE-FAILURE ERROR PATH
+# =====================================================================
+#
+# UploadService raised DocumentUploadError on generic filesystem failures but
+# never imported it, so this branch died with NameError and the domain
+# exception never reached the application's exception handlers. No test
+# exercised the branch, so the suite stayed green.
+
+def make_valid_upload_file():
+    """Builds an UploadFile that passes every validation and reaches the write step."""
+    from fastapi import UploadFile
+
+    return UploadFile(
+        file=io.BytesIO(b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj"),
+        filename="write_failure.pdf",
+        headers={"content-type": "application/pdf"}
+    )
+
+
+def failing_write_open(created_paths, error):
+    """Returns an `open` replacement that creates the file, then fails on write.
+
+    Creating the file for real matters: it is what makes the service's cleanup
+    branch (`if target_path.exists(): target_path.unlink()`) actually run.
+    """
+    from unittest.mock import MagicMock
+
+    def _open(path, mode="r", *args, **kwargs):
+        Path(path).touch()
+        created_paths.append(Path(path))
+        handle = MagicMock()
+        handle.__enter__.return_value = handle
+        handle.__exit__.return_value = False
+        handle.write.side_effect = error
+        return handle
+
+    return _open
+
+
+def test_generic_write_failure_raises_document_upload_error(tmp_path):
+    """Verify a mid-stream write failure raises DocumentUploadError, not NameError."""
+    import asyncio
+    from unittest.mock import patch
+    from app.utils.exceptions import DocumentUploadError
+
+    upload_dir = tmp_path / "uploads"
+    service = UploadService(upload_dir=upload_dir)
+
+    disk_error = OSError("No space left on device")
+    created = []
+
+    with patch(
+        "app.services.upload_service.open",
+        failing_write_open(created, disk_error),
+        create=True
+    ):
+        with pytest.raises(DocumentUploadError) as exc_info:
+            asyncio.run(service.save_pdf(make_valid_upload_file()))
+
+    # 1. The domain exception is raised — previously this was NameError.
+    assert type(exc_info.value) is DocumentUploadError
+    assert not isinstance(exc_info.value, NameError)
+
+    # 2. The message wraps the underlying filesystem error.
+    assert "Failed to write file to storage" in exc_info.value.message
+    assert "No space left on device" in exc_info.value.message
+
+    # 3. The original OSError is preserved. The implementation uses a bare
+    #    `raise` inside `except`, so Python records it as __context__
+    #    (implicit chaining); it does not use `raise ... from err`.
+    assert exc_info.value.__context__ is disk_error
+
+    # 4. The existing cleanup behavior still removes the partial file.
+    assert created, "the write path was not exercised"
+    assert list(upload_dir.glob("*.pdf")) == []
+
+
+def test_generic_open_failure_raises_document_upload_error(tmp_path):
+    """Verify a failure opening the target file also surfaces as DocumentUploadError."""
+    import asyncio
+    from unittest.mock import patch
+    from app.utils.exceptions import DocumentUploadError
+
+    service = UploadService(upload_dir=tmp_path / "uploads")
+    permission_error = PermissionError("Permission denied")
+
+    with patch(
+        "app.services.upload_service.open",
+        side_effect=permission_error,
+        create=True
+    ):
+        with pytest.raises(DocumentUploadError) as exc_info:
+            asyncio.run(service.save_pdf(make_valid_upload_file()))
+
+    assert "Failed to write file to storage" in exc_info.value.message
+    assert "Permission denied" in exc_info.value.message
+    assert exc_info.value.__context__ is permission_error
+
+
+def test_generic_write_failure_maps_to_http_500(isolated_upload_dir):
+    """Verify the domain exception now reaches the app's DocumentUploadError handler.
+
+    This is the point of the fix: with NameError the request never reached the
+    registered handler and could not produce the intended masked 500 response.
+    """
+    from unittest.mock import patch
+
+    created = []
+
+    with patch(
+        "app.services.upload_service.open",
+        failing_write_open(created, OSError("No space left on device")),
+        create=True
+    ):
+        response = client.post(
+            "/api/v1/documents/upload",
+            files={"file": ("boom.pdf", b"%PDF-1.4\ncontent", "application/pdf")}
+        )
+
+    assert response.status_code == 500
+    data = response.json()
+    assert data["success"] is False
+    # The existing masked message is unchanged — no internals are leaked.
+    assert data["message"] == "An error occurred while processing the uploaded file."
+    assert "No space left on device" not in data["message"]
+
+
+def test_document_upload_error_is_importable_in_the_service_module():
+    """Guards against the import regressing and reintroducing the NameError."""
+    import app.services.upload_service as upload_module
+    from app.utils.exceptions import DocumentUploadError
+
+    assert hasattr(upload_module, "DocumentUploadError")
+    # It must be the project's existing exception, not a redefined local one.
+    assert upload_module.DocumentUploadError is DocumentUploadError
+    assert issubclass(DocumentUploadError, Exception)
