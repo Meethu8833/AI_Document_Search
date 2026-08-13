@@ -53,7 +53,8 @@ class IngestionService:
         self,
         file_path: str,
         document_id: str,
-        source: str | None = None
+        source: str | None = None,
+        owner_id: str | None = None
     ) -> IngestionResult:
         """Ingests a document through extraction, chunking, embedding, and vector upsert.
 
@@ -61,6 +62,10 @@ class IngestionService:
             file_path: Physical path to the saved PDF document on disk.
             document_id: Canonical UUID string representing the document.
             source: Original filename or user-facing source descriptor.
+            owner_id: Who the document belongs to, from ``Caller.owner_key``.
+                Stamped onto every vector so retrieval can be scoped to one
+                caller. None leaves the vectors unowned, and therefore
+                unreachable through the owner-filtered query path.
 
         Returns:
             IngestionResult: Object containing ingestion statistics and status.
@@ -88,9 +93,10 @@ class IngestionService:
 
         # 2. Log ingestion_started
         logger.info(
-            "ingestion_started | document_id=%s | source=%s | file_size=%s",
+            "ingestion_started | document_id=%s | source=%s | owner_id=%s | file_size=%s",
             document_id,
             source or "unknown",
+            owner_id or "none",
             f"{file_size} bytes" if file_size is not None else "unknown",
         )
 
@@ -146,6 +152,12 @@ class IngestionService:
                 embedding_result = await self.embedding_service.generate_embeddings(
                     chunking_result
                 )
+                # Set here rather than passed into generate_embeddings: the
+                # embedding layer derives its fields from the chunks and has no
+                # notion of who is uploading. Ownership is the ingestion
+                # pipeline's concern, and this is the last point before the
+                # vectors are written.
+                embedding_result.owner_id = owner_id
             except EmbeddingError as exc:
                 logger.error("ingestion_failed | stage=embedding | document_id=%s | reason=%s", document_id, str(exc))
                 raise EmbeddingIngestionError(f"Embedding generation failed: {str(exc)}") from exc

@@ -10,9 +10,10 @@ transaction it was built on.
 
 import logging
 import os
+from dataclasses import dataclass
 from functools import lru_cache
 
-from fastapi import Depends
+from fastapi import Depends, Header
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
@@ -20,6 +21,7 @@ from app.db.session import get_db
 from app.models.user import User
 from app.services.auth_service import AuthService
 from app.services.document_catalog_service import DocumentCatalogService
+from app.services.guest_service import GuestService, GuestSession
 from app.services.pdf_loader import PDFLoader
 from app.services.upload_service import UploadService
 from app.rag.text_chunker import TextChunker
@@ -29,6 +31,7 @@ from app.rag.retrieval_service import RetrievalService
 from app.rag.prompt_builder import PromptBuilder
 from app.rag.chat_provider import ChatProvider, OllamaChatProvider, OpenAIChatProvider
 from app.rag.chat_service import ChatService
+from app.rag.suggestion_service import SuggestionService
 from app.rag.ingestion_service import IngestionService
 from app.utils.exceptions import ChatProviderError, InvalidTokenError
 
@@ -154,6 +157,20 @@ def get_chat_service() -> ChatService:
     )
 
 
+@lru_cache()
+def get_suggestion_service() -> SuggestionService:
+    """Returns a cached SuggestionService for document opening questions.
+
+    Cached deliberately, unlike ``get_chat_service``: the service holds a
+    per-document result cache, and a fresh instance per request would discard it
+    and pay for a new LLM call every time the welcome screen is shown.
+    """
+    return SuggestionService(
+        retrieval_service=get_retrieval_service(),
+        chat_provider=get_chat_provider()
+    )
+
+
 def get_ingestion_service() -> IngestionService:
     """Returns a new IngestionService instance, injecting dependencies."""
     return IngestionService(
@@ -204,3 +221,143 @@ def get_current_user(
         raise InvalidTokenError("Not authenticated.")
 
     return auth_service.get_user_from_token(credentials.credentials)
+
+
+# =====================================================================
+# GUEST ACCESS PROVIDERS
+# =====================================================================
+
+# Cached, unlike the authentication providers: the guest store *is* the state,
+# so a fresh instance per request would hand every visitor an empty allowance
+# and make the limits unenforceable.
+@lru_cache()
+def get_guest_service() -> GuestService:
+    """Returns the process-wide guest session store.
+
+    Tests override this provider to get an isolated store, the same way they
+    override the upload and catalog services.
+    """
+    return GuestService()
+
+
+def get_guest_session_id(
+    x_guest_id: str | None = Header(
+        default=None,
+        alias="X-Guest-Id",
+        description="Guest session id from POST /api/v1/guest/session.",
+    ),
+) -> str | None:
+    """Reads the guest session id from the request headers.
+
+    A header rather than a cookie: the frontend already attaches a bearer token
+    the same way, and it keeps this out of cross-site cookie behaviour entirely.
+    """
+    return x_guest_id
+
+
+# The same Bearer scheme, but *not* declared as a security requirement.
+#
+# `get_optional_user` cannot depend on `bearer_scheme`: doing so makes FastAPI
+# publish `security: [{BearerAuth: []}]` on every operation that uses it, which
+# would tell Swagger UI and generated clients that a token is mandatory on the
+# document and chat routes. It is not — those routes are the guest tier's whole
+# purpose — so the header is read directly here and the operations stay
+# correctly documented as usable without an account.
+def get_optional_bearer_token(
+    authorization: str | None = Header(
+        default=None,
+        alias="Authorization",
+        description="Optional `Bearer <token>`. Omit it to be treated as a guest.",
+        include_in_schema=False,
+    ),
+) -> str | None:
+    """Extracts a Bearer token from the Authorization header, if one is present.
+
+    Returns ``None`` for an absent header and for any non-Bearer scheme, which
+    the caller treats as "anonymous". A malformed *Bearer* value is passed
+    through as an empty token so it is rejected rather than silently ignored.
+    """
+    if not authorization:
+        return None
+
+    scheme, _, credentials = authorization.partition(" ")
+    if scheme.lower() != "bearer":
+        return None
+
+    return credentials.strip()
+
+
+def get_optional_user(
+    token: str | None = Depends(get_optional_bearer_token),
+    auth_service: AuthService = Depends(get_auth_service),
+) -> User | None:
+    """Resolves the caller to a user, or to ``None`` when not signed in.
+
+    The permissive counterpart to :func:`get_current_user`, for the endpoints
+    that serve both tiers. A *missing* token means "guest" and returns ``None``;
+    a token that is present but bad still raises, so a client whose session has
+    expired is told so rather than being silently downgraded to the free tier
+    mid-session and left wondering why its documents vanished.
+    """
+    if token is None:
+        return None
+
+    return auth_service.get_user_from_token(token)
+
+
+@dataclass
+class Caller:
+    """Who is making a request, across both tiers.
+
+    Endpoints depend on this instead of branching on a nullable user, so the
+    guest path cannot be forgotten at a call site: there is exactly one object,
+    and it always knows which tier it belongs to.
+    """
+
+    user: User | None
+    guest: GuestSession | None
+
+    @property
+    def is_guest(self) -> bool:
+        """True when the free tier's limits apply to this request."""
+        return self.user is None
+
+    @property
+    def owner_key(self) -> str:
+        """The value recorded as a document's owner for this caller.
+
+        The single place an identity becomes a storage key, so the catalog never
+        has to know the difference between the two tiers: a signed-in user is
+        their account UUID, a guest is their session id under a ``guest:``
+        prefix. The prefix is what keeps the two namespaces from colliding — a
+        guest id is ``secrets.token_urlsafe`` output and could otherwise, in
+        principle, be mistaken for some other identifier.
+
+        Guest ownership therefore lasts exactly as long as the guest session
+        does. That is intended: the documents outlive the session on disk, but
+        become unreachable, which is the same fail-closed treatment legacy
+        entries get.
+        """
+        if self.user is not None:
+            return str(self.user.id)
+
+        return f"guest:{self.guest.guest_id}"
+
+
+def get_caller(
+    user: User | None = Depends(get_optional_user),
+    guest_id: str | None = Depends(get_guest_session_id),
+    guest_service: GuestService = Depends(get_guest_service),
+) -> Caller:
+    """Resolves the caller to a signed-in user or a live guest session.
+
+    A valid token wins: a signed-in user who still has a stale guest id in
+    storage is a full account, and their request must not be metered.
+
+    Raises:
+        GuestSessionRequiredError: If there is no user and no usable guest id.
+    """
+    if user is not None:
+        return Caller(user=user, guest=None)
+
+    return Caller(user=None, guest=guest_service.get_session(guest_id))

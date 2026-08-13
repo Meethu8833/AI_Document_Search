@@ -1,0 +1,17 @@
+{
+  "success": true,
+  "document_id": "402918b3-03bd-47e0-a83e-7af636d341a6",
+  "filename": "Differential_Commission_New_Workflow.docx",
+  "status": "completed",
+  "page_count": 1,
+  "non_empty_page_count": 1,
+  "character_count": 10755,
+  "chunk_count": 15,
+  "embedding_count": 15,
+  "vector_count": 15,
+  "embedding_model": "BAAI/bge-small-en-v1.5",
+  "embedding_dimension": 384,
+  "duration_ms": 3886.542352000106,
+  "created_at": "2026-08-12T10:05:47.721506Z",
+  "owner_id": "2d0c6778-b315-49ea-9c4b-1f129d99fa0b"
+}

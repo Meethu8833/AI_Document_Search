@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from fastapi.testclient import TestClient
 
+from tests.conftest import SUITE_OWNER_KEY
 from app.main import app
 from app.api.dependencies import (
     get_document_catalog_service,
@@ -283,7 +284,7 @@ def upload_pdf(filename: str = "handbook.pdf"):
 
 def test_successful_upload_writes_a_sidecar_beside_the_pdf(shared_document_dir, stub_ingestion_service):
     """The stored PDF and its catalog entry share one document_id."""
-    async def ingest(file_path, document_id, source):
+    async def ingest(file_path, document_id, source, owner_id=None):
         return make_ingestion_result(document_id=document_id, filename=source)
 
     stub_ingestion_service.ingest.side_effect = ingest
@@ -306,7 +307,7 @@ def test_successful_upload_writes_a_sidecar_beside_the_pdf(shared_document_dir, 
 
 def test_upload_response_body_is_unchanged_by_catalog_persistence(shared_document_dir, stub_ingestion_service):
     """Persistence adds nothing to the HTTP contract — created_at stays internal."""
-    async def ingest(file_path, document_id, source):
+    async def ingest(file_path, document_id, source, owner_id=None):
         return make_ingestion_result(document_id=document_id, filename=source)
 
     stub_ingestion_service.ingest.side_effect = ingest
@@ -321,7 +322,7 @@ def test_upload_response_body_is_unchanged_by_catalog_persistence(shared_documen
 
 def test_two_uploads_produce_two_independent_sidecars(shared_document_dir, stub_ingestion_service):
     """Each upload is catalogued separately."""
-    async def ingest(file_path, document_id, source):
+    async def ingest(file_path, document_id, source, owner_id=None):
         return make_ingestion_result(document_id=document_id, filename=source)
 
     stub_ingestion_service.ingest.side_effect = ingest
@@ -336,7 +337,7 @@ def test_two_uploads_produce_two_independent_sidecars(shared_document_dir, stub_
 
 def test_catalog_write_failure_still_returns_the_successful_upload(shared_document_dir, stub_ingestion_service, caplog):
     """Metadata persistence is best-effort: ingestion already succeeded."""
-    async def ingest(file_path, document_id, source):
+    async def ingest(file_path, document_id, source, owner_id=None):
         return make_ingestion_result(document_id=document_id, filename=source)
 
     stub_ingestion_service.ingest.side_effect = ingest
@@ -385,11 +386,20 @@ def test_catalog_directory_is_not_a_client_supplied_parameter():
 # 4. GET /api/v1/documents
 # =====================================================================
 
-def seed_catalog(catalog_dir: Path, *results: IngestionResult) -> DocumentCatalogService:
-    """Write catalog entries into the directory the endpoint reads from."""
+def seed_catalog(
+    catalog_dir: Path,
+    *results: IngestionResult,
+    owner_id: str | None = SUITE_OWNER_KEY,
+) -> DocumentCatalogService:
+    """Write catalog entries into the directory the endpoint reads from.
+
+    Entries are owned by the suite's signed-in user by default, since the
+    listing endpoint returns only what the caller owns. Tests about ownership
+    itself pass ``owner_id`` explicitly.
+    """
     service = DocumentCatalogService(catalog_dir=catalog_dir)
     for result in results:
-        service.save(result)
+        service.save(result, owner_id=owner_id)
     return service
 
 
@@ -483,7 +493,16 @@ def test_listing_route_takes_no_client_supplied_parameters():
     schema = client.get("/openapi.json").json()
     operation = schema["paths"]["/api/v1/documents"]["get"]
 
-    assert operation.get("parameters", []) == []
+    # X-Guest-Id is a deliberate part of the published contract — it identifies
+    # the guest session whose allowance and documents the request is scoped to.
+    # Anything *else* appearing here would be internal wiring escaping into the
+    # request, which is what this test exists to catch.
+    unexpected = [
+        parameter
+        for parameter in operation.get("parameters", [])
+        if parameter.get("name") != "X-Guest-Id"
+    ]
+    assert unexpected == []
 
 
 def test_upload_contract_is_unchanged_by_the_listing_endpoint():
@@ -491,11 +510,21 @@ def test_upload_contract_is_unchanged_by_the_listing_endpoint():
     schema = client.get("/openapi.json").json()
     upload = schema["paths"]["/api/v1/documents/upload"]["post"]
 
-    assert sorted(upload["responses"].keys()) == ["201", "422"]
+    # 401/403 were added when the guest tier landed: the route now serves both
+    # a signed-in user and a metered anonymous guest. The contract this test
+    # guards is the *success and validation* shape, which is unchanged — so the
+    # assertion pins those and tolerates the access-control codes alongside them.
+    assert {"201", "422"} <= set(upload["responses"].keys())
+    assert set(upload["responses"].keys()) <= {"201", "401", "403", "422"}
     assert upload["responses"]["201"]["content"]["application/json"]["schema"] == {
         "$ref": "#/components/schemas/IngestionResult"
     }
-    assert upload.get("parameters", []) == []
+    upload_parameters = [
+        parameter
+        for parameter in upload.get("parameters", [])
+        if parameter.get("name") != "X-Guest-Id"
+    ]
+    assert upload_parameters == []
     assert sorted(schema["components"]["schemas"]["IngestionResult"]["properties"].keys()) == [
         "character_count",
         "chunk_count",
@@ -518,13 +547,22 @@ def test_chat_contract_is_unchanged_by_the_listing_endpoint():
     schema = client.get("/openapi.json").json()
     chat = schema["paths"]["/api/v1/chat"]["post"]
 
-    assert sorted(chat["responses"].keys()) == ["200", "422"]
+    # 401/403 were added when the guest tier landed: the route now serves both
+    # a signed-in user and a metered anonymous guest. The contract this test
+    # guards is the *success and validation* shape, which is unchanged — so the
+    # assertion pins those and tolerates the access-control codes alongside them.
+    assert {"200", "422"} <= set(chat["responses"].keys())
+    assert set(chat["responses"].keys()) <= {"200", "401", "403", "422"}
     assert chat["requestBody"]["content"]["application/json"]["schema"] == {
         "$ref": "#/components/schemas/ChatRequest"
     }
+    # `history` was added so a follow-up ("re check", "that's not right") can
+    # refer back to earlier turns. It is optional and defaults to empty, so the
+    # single-turn contract this test guards still holds.
     assert sorted(schema["components"]["schemas"]["ChatRequest"]["properties"].keys()) == [
         "document_id",
         "filters",
+        "history",
         "max_context_characters",
         "min_score",
         "question",

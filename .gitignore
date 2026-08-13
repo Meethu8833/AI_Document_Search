@@ -2,7 +2,11 @@
 backend/venv/
 __pycache__/
 *.pyc
-.env
+
+# Env files — ignore every variant (.env, .env.bak, .env.bak.<ts>, .env.local),
+# but keep the checked-in templates.
+.env*
+!.env.example
 
 # Node
 frontend/node_modules/

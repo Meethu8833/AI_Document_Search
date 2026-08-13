@@ -16,7 +16,7 @@ import asyncio
 import json
 import logging
 import os
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
 import httpx
 import openai
@@ -33,6 +33,22 @@ from app.utils.exceptions import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class ChatTurn(BaseModel):
+    """A single prior turn of the conversation, replayed to the model.
+
+    Carried as its own message rather than folded into the user prompt text:
+    the chat APIs both providers speak already model a conversation as a list of
+    role-tagged turns, and a small model follows that structure far more
+    reliably than it follows a transcript pasted inside one string.
+    """
+
+    role: Literal["user", "assistant"] = Field(
+        ...,
+        description="Who produced this turn. System turns are the caller's to set, never history's."
+    )
+    content: str = Field(..., description="The verbatim text of the turn")
 
 
 class ChatGeneration(BaseModel):
@@ -53,12 +69,16 @@ class ChatProvider(abc.ABC):
         self,
         system_prompt: str,
         user_prompt: str,
+        history: Optional[List[ChatTurn]] = None,
     ) -> ChatGeneration:
         """Sends the system and user prompts to the LLM and returns the generation.
 
         Args:
             system_prompt: Grounding system instructions.
             user_prompt: Structured user query containing retrieved context.
+            history: Earlier turns of this conversation, oldest first, replayed
+                between the system prompt and the current question. Defaults to
+                None, which sends a single-turn request exactly as before.
 
         Returns:
             ChatGeneration: Model output and token usage.
@@ -87,6 +107,25 @@ class _TransientRetryMixin:
 
     max_retries: int
     backoff_factor: float
+
+    @staticmethod
+    def _compose_messages(
+        system_prompt: str,
+        user_prompt: str,
+        history: Optional[List[ChatTurn]],
+    ) -> List[Dict[str, str]]:
+        """Lays out system, prior turns, then the current question.
+
+        Ordering is what makes the replay legible: the model reads its
+        instructions first, then the conversation as it actually happened, and
+        finally the question it must answer now. Both providers speak the same
+        role-tagged shape, so this is shared rather than duplicated.
+        """
+        messages: List[Dict[str, str]] = [{"role": "system", "content": system_prompt}]
+        for turn in history or []:
+            messages.append({"role": turn.role, "content": turn.content})
+        messages.append({"role": "user", "content": user_prompt})
+        return messages
 
     async def _handle_transient_error(self, exc: ChatProviderError, attempt: int) -> None:
         """Determines if a transient exception can be retried and applies bounded backoff."""
@@ -150,6 +189,7 @@ class OpenAIChatProvider(_TransientRetryMixin, ChatProvider):
         self,
         system_prompt: str,
         user_prompt: str,
+        history: Optional[List[ChatTurn]] = None,
     ) -> ChatGeneration:
         """Executes LLM completions call with retry logic and error wrapping."""
         attempt = 0
@@ -164,10 +204,7 @@ class OpenAIChatProvider(_TransientRetryMixin, ChatProvider):
                 
                 response = await self.client.chat.completions.create(
                     model=self._model,
-                    messages=[
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt}
-                    ],
+                    messages=self._compose_messages(system_prompt, user_prompt, history),
                     timeout=self.timeout
                 )
 
@@ -327,18 +364,21 @@ class OllamaChatProvider(_TransientRetryMixin, ChatProvider):
         """Returns the fully qualified Ollama chat completions endpoint."""
         return f"{self._base_url}/api/chat"
 
-    def _build_payload(self, system_prompt: str, user_prompt: str) -> Dict[str, Any]:
+    def _build_payload(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        history: Optional[List[ChatTurn]] = None,
+    ) -> Dict[str, Any]:
         """Builds the Ollama /api/chat request body.
 
         The grounded system/user prompts arrive verbatim from PromptBuilder and are
-        mapped onto Ollama's message roles without alteration.
+        mapped onto Ollama's message roles without alteration. Prior turns, when
+        supplied, sit between them in conversation order.
         """
         return {
             "model": self._model,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
+            "messages": self._compose_messages(system_prompt, user_prompt, history),
             "stream": False,
             "options": {"temperature": self.temperature},
         }
@@ -347,6 +387,7 @@ class OllamaChatProvider(_TransientRetryMixin, ChatProvider):
         self,
         system_prompt: str,
         user_prompt: str,
+        history: Optional[List[ChatTurn]] = None,
     ) -> ChatGeneration:
         """Executes a local Ollama chat call with retry logic and error wrapping."""
         attempt = 0
@@ -362,7 +403,7 @@ class OllamaChatProvider(_TransientRetryMixin, ChatProvider):
 
                 response = await self.client.post(
                     self.chat_url,
-                    json=self._build_payload(system_prompt, user_prompt),
+                    json=self._build_payload(system_prompt, user_prompt, history),
                     timeout=self.timeout,
                 )
 

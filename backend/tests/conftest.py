@@ -15,6 +15,7 @@ a machine with no PostgreSQL running; only the authentication tests opt in.
 """
 
 import os
+import uuid
 from pathlib import Path
 
 import pytest
@@ -40,8 +41,50 @@ os.environ["JWT_ALGORITHM"] = "HS256"
 os.environ["ACCESS_TOKEN_EXPIRE_MINUTES"] = "60"
 
 from app.main import app  # noqa: E402
-from app.api.dependencies import get_document_catalog_service  # noqa: E402
+from app.api.dependencies import (  # noqa: E402
+    get_document_catalog_service,
+    get_optional_user,
+)
+from app.models.user import User  # noqa: E402
+from app.schemas.document import DocumentCatalogEntry  # noqa: E402
 from app.services.document_catalog_service import DocumentCatalogService  # noqa: E402
+
+# The account the document and chat suites run as, via `authenticated_caller`.
+# Exposed as a constant because documents are now owned: a fixture that writes a
+# catalog entry the suite is meant to be able to read must stamp this id on it.
+SUITE_USER_ID = uuid.UUID("00000000-0000-0000-0000-0000000000a1")
+SUITE_OWNER_KEY = str(SUITE_USER_ID)
+
+
+def catalog_entry(document_id: str, owner_id: str | None = SUITE_OWNER_KEY, **overrides):
+    """Builds a catalog entry owned by the suite user unless told otherwise.
+
+    Ownership defaults to the signed-in suite account, so tests about listing,
+    retrieval or error mapping keep exercising their real subject rather than
+    tripping the ownership check. Tests *about* ownership pass ``owner_id``
+    explicitly — another user's id, or None for a pre-ownership entry.
+    """
+    from datetime import datetime, timezone
+
+    fields = {
+        "success": True,
+        "document_id": document_id,
+        "filename": f"{document_id}.pdf",
+        "status": "completed",
+        "page_count": 1,
+        "non_empty_page_count": 1,
+        "character_count": 100,
+        "chunk_count": 1,
+        "embedding_count": 1,
+        "vector_count": 1,
+        "embedding_model": "BAAI/bge-small-en-v1.5",
+        "embedding_dimension": 384,
+        "duration_ms": 1.0,
+        "created_at": datetime.now(timezone.utc),
+        "owner_id": owner_id,
+    }
+    fields.update(overrides)
+    return DocumentCatalogEntry(**fields)
 
 
 @pytest.fixture(autouse=True)
@@ -145,3 +188,38 @@ def db_session(clean_users):
         yield session
     finally:
         session.close()
+
+
+# =====================================================================
+# CALLER IDENTITY
+# =====================================================================
+
+@pytest.fixture(autouse=True)
+def authenticated_caller():
+    """Makes the document and chat suites run as a signed-in user.
+
+    Those endpoints serve two tiers. An anonymous caller is a *guest*, metered
+    against a small free allowance, and an anonymous caller with no guest
+    session at all is refused outright. That is the point of the guest tier, but
+    it is not what these suites are about: they test ingestion, retrieval,
+    catalog persistence and error mapping, and they were written before either
+    tier existed.
+
+    Overriding ``get_optional_user`` puts them back on the unmetered path, so a
+    test asserting that a 20MB upload yields 413 gets its 413 rather than a
+    guest-quota 403. The guest tier's own behaviour is covered directly, and
+    deliberately without this fixture, in ``test_guest_access.py``.
+
+    Autouse so no existing test needed editing. Individual tests opt out by
+    popping the override — ``test_public_endpoints_regression.py`` does exactly
+    that, since its subject *is* what an anonymous caller receives.
+    """
+    user = User(
+        id=SUITE_USER_ID,
+        email="suite@example.com",
+        password_hash="not-a-real-hash",
+        is_active=True,
+    )
+    app.dependency_overrides[get_optional_user] = lambda: user
+    yield user
+    app.dependency_overrides.pop(get_optional_user, None)

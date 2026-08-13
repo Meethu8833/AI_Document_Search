@@ -140,6 +140,15 @@ class DocumentCatalogEntry(IngestionResult):
         ...,
         description="UTC timestamp (ISO 8601 with offset) when the catalog entry was written"
     )
+    owner_id: str | None = Field(
+        default=None,
+        description=(
+            "Who uploaded the document: the account's UUID for a signed-in user, "
+            "'guest:<session id>' for the anonymous tier. None marks an entry written "
+            "before ownership was recorded; such documents are treated as belonging to "
+            "nobody and are unreachable, rather than being readable by everyone."
+        )
+    )
 
     model_config = ConfigDict(
         json_schema_extra={
@@ -157,7 +166,8 @@ class DocumentCatalogEntry(IngestionResult):
                 "embedding_model": "BAAI/bge-small-en-v1.5",
                 "embedding_dimension": 384,
                 "duration_ms": 4280.5,
-                "created_at": "2026-01-15T09:31:22.481920+00:00"
+                "created_at": "2026-01-15T09:31:22.481920+00:00",
+                "owner_id": "9f1c4e7a-2b60-4d18-9a3e-5c81f0b2d4e6"
             }
         }
     )

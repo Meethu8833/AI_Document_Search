@@ -122,7 +122,7 @@ def test_extract_corrupted_pdf(pdf_loader: PDFLoader):
     try:
         with pytest.raises(PDFCorruptedError) as exc_info:
             pdf_loader.extract(document_id="some-id", file_path=tmp_path)
-        assert "corrupted or invalid format" in str(exc_info.value)
+        assert "corrupted or not a valid" in str(exc_info.value)
     finally:
         import gc
         gc.collect()
@@ -139,7 +139,7 @@ def test_extract_empty_pdf(pdf_loader: PDFLoader):
     try:
         with pytest.raises(PDFOpenError) as exc_info:
             pdf_loader.extract(document_id="some-id", file_path=tmp_path)
-        assert "empty PDF file" in str(exc_info.value)
+        assert "Cannot open empty file" in str(exc_info.value)
     finally:
         import gc
         gc.collect()
@@ -175,4 +175,4 @@ def test_extract_nonexistent_file(pdf_loader: PDFLoader):
     non_existent = Path("non_existent_document_file_path.pdf")
     with pytest.raises(PDFOpenError) as exc_info:
         pdf_loader.extract(document_id="some-id", file_path=non_existent)
-    assert "PDF file not found" in str(exc_info.value)
+    assert "File not found" in str(exc_info.value)

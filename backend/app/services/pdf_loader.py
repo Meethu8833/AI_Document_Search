@@ -1,20 +1,26 @@
-"""Service responsible for loading PDF files and extracting plain text page-by-page.
+"""Service responsible for loading documents and extracting plain text page-by-page.
 
-Provides structured results containing both page-wise text and full concatenated text,
-enriched with metadata such as page counts and character counts to facilitate downstream
-RAG pipeline steps (chunking, token estimation, and database storage).
+Extraction itself is delegated to the per-format registry in
+``document_extractors``; this module owns the concerns that are the same for
+every format: validating the file exists and is non-empty, assembling the
+page-wise result, computing the summary metadata downstream steps rely on, and
+translating failures into the PDFLoaderError hierarchy.
+
+The class remains named PDFLoader so existing wiring and tests keep working; it
+is no longer PDF-specific.
 """
 
 import logging
 from pathlib import Path
 from typing import TypedDict, List, Union
-import fitz  # PyMuPDF
 
+from app.services.document_extractors import get_extractor
 from app.utils.exceptions import (
     PDFLoaderError,
     PDFCorruptedError,
     PDFOpenError,
     NoReadableTextError,
+    UnsupportedFileTypeError,
 )
 
 logger = logging.getLogger(__name__)
@@ -32,7 +38,7 @@ class PageTextDict(TypedDict):
 
 
 class PDFExtractionResult(TypedDict):
-    """Structure representing the final extraction result of a PDF document.
+    """Structure representing the final extraction result of a document.
 
     Enriched with document-level metadata (total pages, non-empty pages, characters)
     crucial for configuring text splitters, estimating tokens, and calculating
@@ -47,20 +53,23 @@ class PDFExtractionResult(TypedDict):
 
 
 class PDFLoader:
-    """Service responsible for loading PDF files and extracting plain text page-by-page.
+    """Service responsible for loading documents and extracting plain text page-by-page.
 
     Designed to be independent of later steps (like chunking and embedding) to maintain
     Clean Architecture boundaries.
     """
 
     def extract(self, document_id: str, file_path: Union[str, Path]) -> PDFExtractionResult:
-        """Extracts plain text page-by-page from the given PDF file.
+        """Extracts plain text page-by-page from the given document.
+
+        The extractor is selected from the registry by file extension, so PDFs,
+        Office documents, and plain-text formats all return the same structure.
 
         Enriches the results with document and page-level character and page counts.
 
         Args:
             document_id: The unique identifier (UUID) generated for the document.
-            file_path: Path to the PDF file on disk.
+            file_path: Path to the document on disk.
 
         Returns:
             PDFExtractionResult: A dictionary containing the document_id, total page count,
@@ -70,90 +79,58 @@ class PDFLoader:
 
         Raises:
             PDFOpenError: If the file does not exist, cannot be read, or is empty.
-            PDFCorruptedError: If PyMuPDF fails to parse/open the PDF.
-            NoReadableTextError: If no readable text is found on any page.
+            PDFCorruptedError: If the file is not a valid document of its format.
+            NoReadableTextError: If no readable text is found anywhere in the document.
+            UnsupportedFileTypeError: If no extractor is registered for the extension.
             PDFLoaderError: If any other unexpected error occurs during extraction.
         """
         path = Path(file_path)
-        logger.info("Starting PDF extraction\nDocument ID: %s", document_id)
+        logger.info("Starting document extraction\nDocument ID: %s", document_id)
 
         # 1. Validate file existence
         if not path.exists():
-            error_msg = f"PDF file not found: {path}"
-            logger.error("PDF extraction failed for Document ID %s: %s", document_id, error_msg)
+            error_msg = f"File not found: {path}"
+            logger.error("Extraction failed for Document ID %s: %s", document_id, error_msg)
             raise PDFOpenError(error_msg)
 
         # 2. Validate file size (check if empty 0 bytes)
         try:
             if path.stat().st_size == 0:
-                error_msg = f"Cannot open empty PDF file: {path}."
-                logger.error("PDF extraction failed for Document ID %s: %s", document_id, error_msg)
+                error_msg = f"Cannot open empty file: {path}."
+                logger.error("Extraction failed for Document ID %s: %s", document_id, error_msg)
                 raise PDFOpenError(error_msg)
         except OSError as e:
             error_msg = f"Failed to get file stats for: {path}. Error: {str(e)}"
-            logger.error("PDF extraction failed for Document ID %s: %s", document_id, error_msg)
+            logger.error("Extraction failed for Document ID %s: %s", document_id, error_msg)
             raise PDFOpenError(error_msg)
 
-        # 3. Read file bytes using standard library (ensures release of file handle immediately)
-        try:
-            with open(path, "rb") as f:
-                file_bytes = f.read()
-        except Exception as e:
-            error_msg = f"Failed to read PDF file from disk: {path}. Error: {str(e)}"
-            logger.error("PDF extraction failed for Document ID %s: %s", document_id, error_msg)
-            raise PDFOpenError(error_msg)
+        # 3. Select the extractor registered for this file's extension.
+        # Raises UnsupportedFileTypeError, which callers map to HTTP 415.
+        extractor = get_extractor(path.name)
 
-        # 4. Open in-memory byte stream with PyMuPDF
+        # 4. Run the format-specific extraction. Extractors raise within the
+        # PDFLoaderError hierarchy, so those propagate unchanged; anything else
+        # is wrapped so no raw library exception escapes this boundary.
         try:
-            doc = fitz.open(stream=file_bytes, filetype="pdf")
-        except fitz.FileDataError as e:
-            error_msg = f"PDF file is corrupted or invalid format: {path}. Error: {str(e)}"
-            logger.error("PDF extraction failed for Document ID %s: %s", document_id, error_msg)
-            raise PDFCorruptedError(error_msg)
+            extraction = extractor(path)
+        except (PDFLoaderError, UnsupportedFileTypeError):
+            raise
         except Exception as e:
-            error_msg = f"Failed to open PDF stream: {path}. Error: {str(e)}"
-            logger.error("PDF extraction failed for Document ID %s: %s", document_id, error_msg)
+            error_msg = f"Failed to extract text from: {path}. Error: {str(e)}"
+            logger.error("Extraction failed for Document ID %s: %s", document_id, error_msg)
             raise PDFLoaderError(error_msg)
 
-        pages_extracted: List[PageTextDict] = []
-        full_text_parts: List[str] = []
-        total_pages = len(doc)
+        pages_extracted: List[PageTextDict] = extraction.pages
+        full_text_parts = [page["text"] for page in pages_extracted]
 
-        try:
-            # Iterate through the pages preserving order
-            for page_num in range(total_pages):
-                page = doc[page_num]
-                # Extract plain text
-                page_text = page.get_text()
-                
-                # Skip empty pages (defined as empty string or containing only whitespace)
-                stripped_text = page_text.strip()
-                if not stripped_text:
-                    continue
-
-                page_char_count = len(stripped_text)
-
-                # Record page-wise text (1-based index) and metadata
-                page_data: PageTextDict = {
-                    "page": page_num + 1,
-                    "text": page_text,
-                    "character_count": page_char_count
-                }
-                pages_extracted.append(page_data)
-                full_text_parts.append(page_text)
-                
-            doc.close()
-        except Exception as e:
-            # Ensure document is closed even if iteration/extraction fails
-            doc.close()
-            error_msg = f"Failed to read and extract text from PDF: {path}. Error: {str(e)}"
-            logger.error("PDF extraction failed for Document ID %s: %s", document_id, error_msg)
-            raise PDFLoaderError(error_msg)
+        # The extractor reports the true unit count, including blank pages it
+        # omitted from the page list, so page_count matches the real document.
+        total_pages = extraction.total_units
 
         # Check if any readable text exists
         if not pages_extracted:
-            error_msg = f"No readable text exists in the PDF: {path}"
-            logger.error("PDF extraction failed for Document ID %s: %s", document_id, error_msg)
+            error_msg = f"No readable text exists in the document: {path}"
+            logger.error("Extraction failed for Document ID %s: %s", document_id, error_msg)
             raise NoReadableTextError(error_msg)
 
         # Join the full document text
@@ -165,7 +142,7 @@ class PDFLoader:
 
         # Log extraction details including summary statistics
         logger.info(
-            "PDF extraction completed successfully\nDocument ID: %s\nPages: %d\nNon-empty pages: %d\nCharacters: %s",
+            "Document extraction completed successfully\nDocument ID: %s\nPages: %d\nNon-empty pages: %d\nCharacters: %s",
             document_id,
             total_pages,
             non_empty_pages,

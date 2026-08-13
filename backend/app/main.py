@@ -22,6 +22,7 @@ from app.utils.exceptions import (
     DocumentUploadError,
     FileSizeLimitExceededException,
     InvalidFileException,
+    UnsupportedFileTypeError,
     ChatServiceError,
     EmptyChatQuestionError,
     ChatRetrievalError,
@@ -38,6 +39,16 @@ from app.utils.exceptions import (
     ChunkingIngestionError,
     EmbeddingIngestionError,
     VectorStoreIngestionError,
+    DocumentCatalogError,
+    DocumentCatalogNotFoundError,
+    DocumentCatalogCorruptError,
+    SuggestionError,
+    SuggestionRetrievalError,
+    SuggestionGenerationError,
+    GuestAccessError,
+    GuestFileTypeNotAllowedError,
+    GuestQuestionLimitReachedError,
+    GuestSessionRequiredError,
 )
 
 
@@ -80,6 +91,24 @@ async def invalid_file_handler(request: Request, exc: InvalidFileException) -> J
     logger.warning("Invalid file upload attempt: %s", exc.message)
     return JSONResponse(
         status_code=status.HTTP_400_BAD_REQUEST,
+        content={
+            "success": False,
+            "message": exc.message
+        }
+    )
+
+
+@app.exception_handler(UnsupportedFileTypeError)
+async def unsupported_file_type_handler(request: Request, exc: UnsupportedFileTypeError) -> JSONResponse:
+    """Handle uploads whose extension has no registered text extractor.
+
+    415 rather than 400: the request is well formed and the file may be valid,
+    but the server cannot turn that media type into searchable text. The message
+    lists the extensions that would work.
+    """
+    logger.warning("Unsupported file type upload attempt: %s", exc.message)
+    return JSONResponse(
+        status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
         content={
             "success": False,
             "message": exc.message
@@ -330,6 +359,91 @@ async def ingestion_error_handler(request: Request, exc: IngestionError) -> JSON
     )
 
 
+@app.exception_handler(DocumentCatalogNotFoundError)
+async def document_catalog_not_found_handler(request: Request, exc: DocumentCatalogNotFoundError) -> JSONResponse:
+    """Handle a request naming a document that has no catalog entry."""
+    logger.info("Document not found: %s", exc.message)
+    return JSONResponse(
+        status_code=status.HTTP_404_NOT_FOUND,
+        content={
+            "success": False,
+            "message": "The requested document could not be found."
+        }
+    )
+
+
+@app.exception_handler(DocumentCatalogCorruptError)
+async def document_catalog_corrupt_handler(request: Request, exc: DocumentCatalogCorruptError) -> JSONResponse:
+    """Handle a catalog entry that exists but cannot be read as a valid record.
+
+    Reported as a server-side fault rather than 404: the document may well
+    exist, so telling the client it does not would be inaccurate.
+    """
+    logger.error("Document catalog entry unreadable: %s", exc.message)
+    return JSONResponse(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        content={
+            "success": False,
+            "message": "The document's metadata could not be read."
+        }
+    )
+
+
+@app.exception_handler(DocumentCatalogError)
+async def document_catalog_error_handler(request: Request, exc: DocumentCatalogError) -> JSONResponse:
+    """Catch-all fallback handler for document catalog errors."""
+    logger.error("Document catalog unhandled exception: %s", exc.message)
+    return JSONResponse(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        content={
+            "success": False,
+            "message": "An unexpected error occurred while reading document metadata."
+        }
+    )
+
+
+@app.exception_handler(SuggestionRetrievalError)
+async def suggestion_retrieval_handler(request: Request, exc: SuggestionRetrievalError) -> JSONResponse:
+    """Handle a failure to sample a document's chunks for suggestions."""
+    logger.error("Suggestion retrieval failure: %s", exc.message)
+    return JSONResponse(
+        status_code=status.HTTP_502_BAD_GATEWAY,
+        content={
+            "success": False,
+            "message": "Failed to read the document's content for suggestions."
+        }
+    )
+
+
+@app.exception_handler(SuggestionGenerationError)
+async def suggestion_generation_handler(request: Request, exc: SuggestionGenerationError) -> JSONResponse:
+    """Handle a provider failure, or a reply containing no usable question.
+
+    Suggestions are an optional convenience: the client falls back to its own
+    generic prompts, so this never blocks the user from asking a question.
+    """
+    logger.error("Suggestion generation failure: %s", exc.message)
+    return JSONResponse(
+        status_code=status.HTTP_502_BAD_GATEWAY,
+        content={
+            "success": False,
+            "message": "Failed to generate suggested questions for this document."
+        }
+    )
+
+
+@app.exception_handler(SuggestionError)
+async def suggestion_error_handler(request: Request, exc: SuggestionError) -> JSONResponse:
+    """Catch-all fallback handler for suggestion service errors."""
+    logger.error("Suggestion service unhandled exception: %s", exc.message)
+    return JSONResponse(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        content={
+            "success": False,
+            "message": "An unexpected error occurred while suggesting questions."
+        }
+    )
+
 @app.exception_handler(EmailAlreadyRegisteredError)
 async def email_already_registered_handler(request: Request, exc: EmailAlreadyRegisteredError) -> JSONResponse:
     """Handle registration of an email address that already has an account.
@@ -410,6 +524,82 @@ async def auth_error_handler(request: Request, exc: AuthError) -> JSONResponse:
         content={
             "success": False,
             "message": "An unexpected error occurred during authentication."
+        }
+    )
+
+
+@app.exception_handler(GuestSessionRequiredError)
+async def guest_session_required_handler(request: Request, exc: GuestSessionRequiredError) -> JSONResponse:
+    """Handle an anonymous request with no usable guest session.
+
+    403 rather than 401: 401 means "your credentials were not accepted", and
+    the client's remedy would be to authenticate. Here the caller is legitimately
+    anonymous and simply needs a session handle, so a `WWW-Authenticate` challenge
+    would point them at the wrong fix.
+
+    ``code`` is machine-readable so the frontend can respond by starting a new
+    session and retrying, rather than matching on the message text.
+    """
+    logger.info("Guest request rejected: no valid guest session")
+    return JSONResponse(
+        status_code=status.HTTP_403_FORBIDDEN,
+        content={
+            "success": False,
+            "code": "guest_session_required",
+            "message": exc.message
+        }
+    )
+
+
+@app.exception_handler(GuestQuestionLimitReachedError)
+async def guest_limit_reached_handler(request: Request, exc: GuestQuestionLimitReachedError) -> JSONResponse:
+    """Handle a guest who has spent their free allowance.
+
+    Not an error in the usual sense — the free tier worked exactly as intended
+    — so the message is the upgrade prompt itself and is passed through
+    verbatim for the client to render.
+    """
+    logger.info("Guest request refused: free allowance exhausted")
+    return JSONResponse(
+        status_code=status.HTTP_403_FORBIDDEN,
+        content={
+            "success": False,
+            "code": "guest_limit_reached",
+            "message": exc.message
+        }
+    )
+
+
+@app.exception_handler(GuestFileTypeNotAllowedError)
+async def guest_file_type_handler(request: Request, exc: GuestFileTypeNotAllowedError) -> JSONResponse:
+    """Handle a guest uploading a format that requires an account.
+
+    Deliberately 403 and not the 415 an unsupported type gets: the server can
+    read this format perfectly well, and what is missing is registration. The
+    distinction is what lets the client say "sign up to upload PDFs" instead of
+    "PDFs are not supported", which would be false.
+    """
+    logger.info("Guest upload refused: file type requires an account")
+    return JSONResponse(
+        status_code=status.HTTP_403_FORBIDDEN,
+        content={
+            "success": False,
+            "code": "guest_file_type_not_allowed",
+            "message": exc.message
+        }
+    )
+
+
+@app.exception_handler(GuestAccessError)
+async def guest_access_error_handler(request: Request, exc: GuestAccessError) -> JSONResponse:
+    """Catch-all fallback handler for guest tier errors."""
+    logger.error("Guest access unhandled domain exception: %s", exc.message)
+    return JSONResponse(
+        status_code=status.HTTP_403_FORBIDDEN,
+        content={
+            "success": False,
+            "code": "guest_access_denied",
+            "message": exc.message
         }
     )
 

@@ -19,6 +19,9 @@ from pathlib import Path
 
 from pydantic import Field, ValidationError, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from dotenv import load_dotenv
+
+load_dotenv(ENV_FILE)
 
 logger = logging.getLogger(__name__)
 

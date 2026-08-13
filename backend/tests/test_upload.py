@@ -79,6 +79,29 @@ def test_swagger_documentation_exposed():
     assert "post" in paths["/api/v1/documents/upload"]
 
 
+def make_ingestion_result(filename: str = "test_guide.pdf") -> IngestionResult:
+    """Builds a successful IngestionResult for tests that mock the pipeline.
+
+    The endpoint returns this verbatim, so the values only need to be valid;
+    tests asserting on specific numbers build their own instance.
+    """
+    return IngestionResult(
+        success=True,
+        document_id=str(uuid.uuid4()),
+        filename=filename,
+        status="completed",
+        page_count=1,
+        non_empty_page_count=1,
+        character_count=100,
+        chunk_count=1,
+        embedding_count=1,
+        vector_count=1,
+        embedding_model="BAAI/bge-small-en-v1.5",
+        embedding_dimension=384,
+        duration_ms=10.0,
+    )
+
+
 def test_upload_valid_pdf(mock_ingestion_service):
     """Verify a valid PDF upload is processed correctly and returns IngestionResult."""
     # Define valid PDF content with %PDF magic bytes
@@ -136,46 +159,80 @@ def test_upload_valid_pdf(mock_ingestion_service):
 
 
 
-def test_upload_invalid_extension():
-    """Verify upload is rejected when file extension is not .pdf."""
-    pdf_content = b"%PDF-1.4\n..."
-    # File name ends with .png instead of .pdf
-    file_payload = {"file": ("test_guide.png", pdf_content, "application/pdf")}
+def test_upload_unsupported_extension():
+    """Verify upload is rejected with 415 when no extractor handles the extension."""
+    file_payload = {"file": ("archive.zip", b"PK\x03\x04binary", "application/zip")}
 
     response = client.post("/api/v1/documents/upload", files=file_payload)
-    
-    assert response.status_code == 400
+
+    assert response.status_code == 415
     data = response.json()
     assert data["success"] is False
-    assert "Only PDF files (.pdf) are allowed" in data["message"]
+    assert "Unsupported file type '.zip'" in data["message"]
+    # The error names what would work, so the caller can retry correctly.
+    assert ".pdf" in data["message"]
 
 
-def test_upload_invalid_content_type():
-    """Verify upload is rejected when content-type header is not application/pdf."""
-    pdf_content = b"%PDF-1.4\n..."
-    # Mimetype set to image/png instead of application/pdf
-    file_payload = {"file": ("test_guide.pdf", pdf_content, "image/png")}
+def test_upload_extensionless_file_is_rejected():
+    """Verify a file with no extension is rejected: no extension, no extractor."""
+    file_payload = {"file": ("README", b"some text", "text/plain")}
 
     response = client.post("/api/v1/documents/upload", files=file_payload)
-    
-    assert response.status_code == 400
-    data = response.json()
-    assert data["success"] is False
-    assert "Only 'application/pdf' is allowed" in data["message"]
+
+    assert response.status_code == 415
+    assert "Unsupported file type 'none'" in response.json()["message"]
 
 
-def test_upload_invalid_magic_bytes():
-    """Verify upload is rejected when content does not start with PDF magic bytes."""
-    # Plain text content starting with 'Hello', but with PDF extension and content-type
-    invalid_content = b"Hello, this is a plain text file, not a PDF."
-    file_payload = {"file": ("test_guide.pdf", invalid_content, "application/pdf")}
+def test_upload_accepts_content_type_mismatch(mock_ingestion_service):
+    """Verify the declared content-type no longer gates the upload.
+
+    Browsers report inconsistent types for the same file, so the extension
+    decides. A .txt sent as image/png is still ingested.
+    """
+    mock_ingestion_service.ingest.return_value = make_ingestion_result()
+    file_payload = {"file": ("notes.txt", b"plain text body", "image/png")}
 
     response = client.post("/api/v1/documents/upload", files=file_payload)
-    
-    assert response.status_code == 400
-    data = response.json()
-    assert data["success"] is False
-    assert "The file is not a valid PDF document" in data["message"]
+
+    assert response.status_code == 201
+
+
+@pytest.mark.parametrize(
+    "filename, content",
+    [
+        ("notes.txt", b"plain text body"),
+        ("readme.md", b"# Heading"),
+        ("data.csv", b"name,score\nada,99"),
+        ("page.html", b"<html><body><p>Body</p></body></html>"),
+        ("config.json", b'{"key": "value"}'),
+        ("script.py", b"def hello():\n    return 1"),
+    ],
+)
+def test_upload_accepts_supported_non_pdf_types(mock_ingestion_service, filename, content):
+    """Verify representative non-PDF types are accepted and ingested."""
+    mock_ingestion_service.ingest.return_value = make_ingestion_result()
+    file_payload = {"file": (filename, content, "application/octet-stream")}
+
+    response = client.post("/api/v1/documents/upload", files=file_payload)
+
+    assert response.status_code == 201
+
+
+def test_uploaded_file_keeps_its_original_extension(isolated_upload_dir, mock_ingestion_service):
+    """Verify the stored file keeps its extension so the extractor can be chosen.
+
+    A .docx saved as UUID.pdf would be handed to the PDF extractor at ingestion
+    and fail, so the suffix must survive the rename.
+    """
+    mock_ingestion_service.ingest.return_value = make_ingestion_result()
+    file_payload = {"file": ("handbook.docx", b"PK\x03\x04docx-bytes", "application/octet-stream")}
+
+    response = client.post("/api/v1/documents/upload", files=file_payload)
+
+    assert response.status_code == 201
+    written = list(isolated_upload_dir.iterdir())
+    assert len(written) == 1
+    assert written[0].suffix == ".docx"
 
 
 def test_upload_oversized_file():
@@ -424,7 +481,12 @@ def test_upload_endpoint_does_not_expose_upload_dir_parameter():
     assert "upload_dir" not in names
 
     # No internal wiring should be reachable from the request at all.
-    assert parameters == [], f"unexpected request parameters exposed: {parameters}"
+    # X-Guest-Id is a deliberate part of the published contract — it identifies
+    # the guest session whose allowance and documents the request is scoped to.
+    # Anything *else* appearing here would be internal wiring escaping into the
+    # request, which is what this test exists to catch.
+    unexpected = [p for p in parameters if p.get("name") != "X-Guest-Id"]
+    assert unexpected == [], f"unexpected request parameters exposed: {unexpected}"
 
 
 def test_upload_endpoint_rejects_a_caller_supplied_upload_dir(tmp_path, mock_ingestion_service):

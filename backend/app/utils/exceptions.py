@@ -22,6 +22,16 @@ class FileSizeLimitExceededException(DocumentUploadError):
     pass
 
 
+class UnsupportedFileTypeError(DocumentUploadError):
+    """Raised when the uploaded file's extension has no registered text extractor.
+
+    Distinct from InvalidFileException: the file may be perfectly valid, it is
+    the *format* that cannot be turned into searchable text. The API layer maps
+    this to 415 Unsupported Media Type rather than 400.
+    """
+    pass
+
+
 class PDFLoaderError(Exception):
     """Base domain exception for PDF loader and extraction operations."""
     
@@ -343,6 +353,33 @@ class DocumentCatalogCorruptError(DocumentCatalogError):
 
 
 # =====================================================================
+# SUGGESTION EXCEPTIONS
+# =====================================================================
+
+class SuggestionError(Exception):
+    """Base domain exception for document question-suggestion operations.
+
+    Kept separate from ChatServiceError: suggestions are a convenience on the
+    welcome screen, and a failure here must never be reported as a failure to
+    answer a question.
+    """
+
+    def __init__(self, message: str):
+        self.message = message
+        super().__init__(message)
+
+
+class SuggestionRetrievalError(SuggestionError):
+    """Raised when the document's chunks could not be sampled from the vector store."""
+    pass
+
+
+class SuggestionGenerationError(SuggestionError):
+    """Raised when the chat provider failed, or returned nothing usable as a question."""
+    pass
+
+
+# =====================================================================
 # AUTHENTICATION EXCEPTIONS
 # =====================================================================
 
@@ -394,5 +431,51 @@ class PasswordHashingError(AuthError):
 
     A server-side fault, not a credential problem — mapped to 500 rather than
     401 so a failing hasher is never mistaken for a wrong password.
+    """
+    pass
+
+
+# =====================================================================
+# GUEST ACCESS
+# =====================================================================
+
+class GuestAccessError(Exception):
+    """Base domain exception for the anonymous (unregistered) guest tier.
+
+    Distinct from ``AuthError``: nothing here is about credentials being wrong.
+    A guest is legitimately unauthenticated — these errors say the free tier's
+    allowance has run out or does not cover what was asked for, and the remedy
+    is always to create an account.
+    """
+
+    def __init__(self, message: str):
+        self.message = message
+        super().__init__(message)
+
+
+class GuestSessionRequiredError(GuestAccessError):
+    """Raised when an anonymous caller omits or sends an unusable guest id.
+
+    The client is expected to obtain one from ``POST /api/v1/guest/session``
+    and echo it back in the ``X-Guest-Id`` header on every later request.
+    """
+    pass
+
+
+class GuestQuestionLimitReachedError(GuestAccessError):
+    """Raised when a guest has already spent every free question.
+
+    The count is held server-side, so clearing browser storage does not reset
+    it. Signing in removes the limit entirely.
+    """
+    pass
+
+
+class GuestFileTypeNotAllowedError(GuestAccessError):
+    """Raised when a guest uploads a format outside the free tier's allowance.
+
+    The file type may be perfectly supported by the ingestion pipeline; what is
+    missing is an account, so this is reported separately from
+    ``UnsupportedFileTypeError`` and carries a different remedy.
     """
     pass

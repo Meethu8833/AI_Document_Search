@@ -3,7 +3,7 @@ import pytest
 from unittest.mock import AsyncMock, MagicMock
 
 from app.rag.chat_service import ChatService, ChatRequest, ChatResponse, ChatSource
-from app.rag.chat_provider import ChatProvider, ChatGeneration
+from app.rag.chat_provider import ChatProvider, ChatGeneration, ChatTurn
 from app.rag.retrieval_service import RetrievalService, RetrievalResult, RetrievalRequest
 from app.rag.vector_store import SearchResult
 from app.rag.prompt_builder import PromptBuilder, PromptResult, PromptSource, PromptRequest
@@ -408,7 +408,10 @@ async def test_call_ordering_and_prompt_integrity(
     # Verify that prompts were passed to provider exactly as built by PromptBuilder
     mock_chat_provider.generate.assert_called_once_with(
         system_prompt="EXACT_SYSTEM_PROMPT_123",
-        user_prompt="EXACT_USER_PROMPT_456"
+        user_prompt="EXACT_USER_PROMPT_456",
+        # The builder's trimmed window is forwarded verbatim. Empty here because
+        # this request carries no prior turns, which is the single-turn case.
+        history=[]
     )
 
     # Extract method names in order from manager's call history
@@ -764,7 +767,9 @@ async def test_usable_context_still_reaches_the_model(
 
     mock_chat_provider.generate.assert_awaited_once_with(
         system_prompt="SYS",
-        user_prompt="USR"
+        user_prompt="USR",
+        # Forwarded from the builder's window; empty for this single-turn request.
+        history=[]
     )
     assert response.answer == "Employees receive 20 paid vacation days per year."
     assert response.used_context_count == 1
@@ -840,3 +845,58 @@ async def test_min_score_is_still_caller_controlled(
     # 3. Zero is honored as a real value, not treated as falsy/absent.
     await chat_service.chat(ChatRequest(question="Q", min_score=0))
     assert mock_retrieval_service.retrieve.call_args[0][0].min_score == 0
+
+
+# =====================================================================
+# CONVERSATION HISTORY REACHES THE PROVIDER
+# =====================================================================
+
+@pytest.mark.anyio
+async def test_history_is_forwarded_to_the_provider(
+    mock_retrieval_service, mock_prompt_builder, mock_chat_provider
+):
+    """Prior turns travel from the request through the builder to the provider.
+
+    This is the whole point of the feature: without it a follow-up such as
+    "re check" arrives with nothing to re-check.
+    """
+    history = [
+        ChatTurn(role="user", content="how many rows are credited?"),
+        ChatTurn(role="assistant", content="12 rows are credited."),
+    ]
+
+    mock_retrieval_service.retrieve.return_value = RetrievalResult(
+        question="re check",
+        top_k=5,
+        results=[],
+        result_count=0,
+        processing_time_ms=1.0,
+    )
+    mock_prompt_builder.build_prompt.return_value = PromptResult(
+        question="re check",
+        system_prompt="SYS",
+        context="CTX",
+        user_prompt="USR",
+        sources=[],
+        context_character_count=3,
+        source_count=0,
+        truncated=False,
+        history=history,
+        has_context=True,
+    )
+    mock_chat_provider.generate.return_value = ChatGeneration(
+        answer="Rechecked: 12 rows.", model="test-model"
+    )
+
+    chat_service = ChatService(
+        retrieval_service=mock_retrieval_service,
+        prompt_builder=mock_prompt_builder,
+        chat_provider=mock_chat_provider,
+    )
+
+    await chat_service.chat(ChatRequest(question="re check", history=history))
+
+    # The builder receives what the caller sent...
+    assert mock_prompt_builder.build_prompt.call_args.args[0].history == history
+    # ...and the provider receives the builder's trimmed window.
+    assert mock_chat_provider.generate.call_args.kwargs["history"] == history

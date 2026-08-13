@@ -2,8 +2,9 @@ import pytest
 from unittest.mock import AsyncMock, MagicMock
 from fastapi.testclient import TestClient
 
+from tests.conftest import catalog_entry
 from app.main import app
-from app.api.dependencies import get_chat_service
+from app.api.dependencies import get_chat_service, get_document_catalog_service
 from app.rag.chat_service import ChatResponse, ChatSource
 from app.utils.exceptions import (
     EmptyChatQuestionError,
@@ -21,9 +22,20 @@ client = TestClient(app)
 
 @pytest.fixture
 def mock_chat_service():
-    """Fixture to mock ChatService and override FastAPI dependency."""
+    """Fixture to mock ChatService and override FastAPI dependency.
+
+    The catalog is overridden alongside it because chat now authorizes the
+    requested document before calling the service: these tests name
+    ``doc-123``, so the catalog reports it as belonging to the suite's
+    signed-in user. Without that the route would 404 and the service under
+    test would never be reached.
+    """
     service = AsyncMock()
+    catalog = MagicMock()
+    catalog.read.return_value = catalog_entry("doc-123")
+    catalog.list_all.return_value = [catalog_entry("doc-123")]
     app.dependency_overrides[get_chat_service] = lambda: service
+    app.dependency_overrides[get_document_catalog_service] = lambda: catalog
     yield service
     app.dependency_overrides.clear()
 

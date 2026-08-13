@@ -70,6 +70,14 @@ class EmbeddingResult(BaseModel):
     Designed to be compatible directly with VectorStore.upsert(EmbeddingResult).
     """
     document_id: str = Field(..., description="The unique identifier (UUID) of the parent document")
+    owner_id: str | None = Field(
+        default=None,
+        description=(
+            "Who owns the parent document, written into each vector's metadata so "
+            "retrieval can be scoped to one caller. None means the vectors carry no "
+            "owner and are therefore unreachable through the owner-filtered query path."
+        )
+    )
     model: str = Field(..., description="The name of the embedding model used")
     embedding_dimension: int = Field(..., description="The length/dimension of the embedding vectors")
     embedding_count: int = Field(..., description="Total number of chunks embedded")

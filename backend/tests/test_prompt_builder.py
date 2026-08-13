@@ -7,7 +7,12 @@ from app.rag.prompt_builder import (
     PromptResult,
     PromptSource,
     SYSTEM_PROMPT,
+    CONVERSATIONAL_SYSTEM_PROMPT,
+    canned_reply,
+    is_conversational,
+    MAX_HISTORY_TURNS,
 )
+from app.rag.chat_provider import ChatTurn
 from app.utils.exceptions import (
     EmptyPromptQuestionError,
     PromptContextError,
@@ -442,11 +447,17 @@ def test_system_prompt_forbids_rag_commentary():
     assert "never mention" in lowered
 
 
-def test_system_prompt_requires_direct_concise_answers():
-    """Verify conciseness and no-preamble directives are present."""
+def test_system_prompt_requires_direct_length_matched_answers():
+    """Verify the length-matching and no-preamble directives are present.
+
+    A specific question must stay short while a broad one is allowed to cover
+    every relevant point, so the prompt has to carry both halves of that rule.
+    """
     lowered = SYSTEM_PROMPT.lower()
 
-    assert "directly and concisely" in lowered
+    assert "match the answer's length to the question" in lowered
+    assert "one or two sentences" in lowered
+    assert "broad or open-ended question" in lowered
     assert "do not repeat the question" in lowered
     assert "preamble" in lowered
 
@@ -456,7 +467,12 @@ def test_system_prompt_includes_a_worked_example():
     assert "Bad answer:" in SYSTEM_PROMPT
     assert "Good answer:" in SYSTEM_PROMPT
     # The good answer states the fact; the bad answer narrates the context.
-    assert "Employees receive 20 paid vacation days per year." in SYSTEM_PROMPT
+    assert "The warranty lasts 24 months from the date of purchase." in SYSTEM_PROMPT
+    # The examples are a frequent source of leakage into answers: a small model
+    # will happily report the example's subject as the document's content. The
+    # prompt must therefore mark them as form-only and name the leak.
+    assert "FORM ONLY" in SYSTEM_PROMPT
+    assert "copied an example instead of reading the excerpts" in SYSTEM_PROMPT
 
 
 def test_system_prompt_retains_injection_defense():
@@ -584,3 +600,209 @@ def test_has_context_defaults_to_true_for_hand_built_results():
     )
 
     assert result.has_context is True
+
+
+# =====================================================================
+# CONVERSATIONAL MESSAGE DETECTION
+# =====================================================================
+
+@pytest.mark.parametrize(
+    "message",
+    ["hi", "Hello", "ok", "okey", "OKAY!", "thanks", "Thank you.", "got it", "bye"],
+)
+def test_is_conversational_accepts_filler(message):
+    """Greetings and acknowledgements carry no information need."""
+    assert is_conversational(message) is True
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "ok, what is the notice period?",
+        "How many days of annual leave do employees get?",
+        "thanks for nothing, now summarise the sick leave policy",
+        "hi, can you list the working hours?",
+    ],
+)
+def test_is_conversational_rejects_real_questions(message):
+    """A question keeps its information need even when it opens with filler.
+
+    Matching is on the whole normalized message, so a leading "ok," must not
+    strip a genuine question of its retrieval.
+    """
+    assert is_conversational(message) is False
+
+
+def test_is_conversational_ignores_surrounding_whitespace():
+    """The UI trims nothing, so padding must not defeat the match."""
+    assert is_conversational("   okay   ") is True
+
+
+@pytest.mark.parametrize(
+    "message",
+    ["how are you", "How are you?", "how's it going", "who are you", "what can you do"],
+)
+def test_is_conversational_accepts_small_talk(message):
+    """Small talk reads like a question but has no document answer.
+
+    Without these, "how are you" reaches retrieval and gets answered from
+    whichever chunks rank highest, which produced replies about the user rather
+    than the assistant.
+    """
+    assert is_conversational(message) is True
+
+
+def test_conversational_prompt_forbids_document_content_and_false_feelings():
+    """The small-talk prompt must not cite the document or mirror feelings back."""
+    lowered = CONVERSATIONAL_SYSTEM_PROMPT.lower()
+
+    assert "never quote, cite, summarize, or mention the document" in lowered
+    assert "never tell the user how they are feeling" in lowered
+    assert "how are you" in lowered
+
+
+def test_canned_reply_is_warm_and_not_robotic():
+    """"how are you" must read as a friendly answer, not a status report.
+
+    Left to the model, this came back as "I'm functioning properly and ready to
+    assist", so the wording is fixed rather than generated.
+    """
+    reply = canned_reply("How are you?")
+
+    assert reply == (
+        "I'm doing great, thanks for asking! Ask me anything about your document "
+        "and I'll find the answer."
+    )
+
+
+@pytest.mark.parametrize("message", ["hi", "thanks", "ok", "who are you", "bye"])
+def test_canned_reply_covers_common_greetings(message):
+    """Every common greeting resolves without an LLM call."""
+    assert canned_reply(message)
+
+
+def test_canned_reply_declines_real_questions():
+    """A document question must fall through to the normal RAG pipeline."""
+    assert canned_reply("What is the notice period?") is None
+
+
+def test_every_canned_reply_is_conversational():
+    """A fixed reply is only reachable when detection also flags the message."""
+    for message in ["how are you", "hi", "thanks", "ok", "bye", "who are you"]:
+        assert is_conversational(message), message
+        assert canned_reply(message), message
+
+
+# =====================================================================
+# CONVERSATION HISTORY
+# =====================================================================
+
+def _make_search_result() -> SearchResult:
+    """A single ordinary retrieved chunk, for tests about history rather than context."""
+    return SearchResult(
+        score=0.91,
+        chunk_id="chunk-hist-1",
+        document_id="doc-hist",
+        page=1,
+        text="left,kind\n5,CREDIT",
+        metadata={"source": "history.csv", "page": 1},
+    )
+
+
+def test_history_is_trimmed_to_the_most_recent_turns():
+    """A long thread is cut from the end, preserving conversation order.
+
+    The tail is what a follow-up refers to, and the window exists so the
+    transcript cannot crowd the document excerpts out of the prompt.
+    """
+    history = [
+        ChatTurn(role="user" if i % 2 == 0 else "assistant", content=f"turn{i}")
+        for i in range(12)
+    ]
+
+    result = PromptBuilder().build_prompt(PromptRequest(
+        question="re check",
+        retrieved_results=[_make_search_result()],
+        history=history,
+    ))
+
+    assert len(result.history) == MAX_HISTORY_TURNS
+    assert [turn.content for turn in result.history] == [
+        f"turn{i}" for i in range(12 - MAX_HISTORY_TURNS, 12)
+    ]
+
+
+def test_short_history_is_passed_through_untouched():
+    """A thread inside the window keeps every turn, in order."""
+    history = [
+        ChatTurn(role="user", content="how many rows are credited?"),
+        ChatTurn(role="assistant", content="12 rows are credited."),
+    ]
+
+    result = PromptBuilder().build_prompt(PromptRequest(
+        question="that's not correct",
+        retrieved_results=[_make_search_result()],
+        history=history,
+    ))
+
+    assert [(t.role, t.content) for t in result.history] == [
+        ("user", "how many rows are credited?"),
+        ("assistant", "12 rows are credited."),
+    ]
+
+
+def test_history_defaults_to_empty_for_a_single_turn_ask():
+    """Omitting history behaves exactly as before the field existed."""
+    result = PromptBuilder().build_prompt(PromptRequest(
+        question="what is this document about?",
+        retrieved_results=[_make_search_result()],
+    ))
+
+    assert result.history == []
+
+
+def test_history_is_not_folded_into_the_user_prompt():
+    """Prior turns travel as their own messages, never as prompt text.
+
+    Pasting the transcript into the user prompt would put the model's own
+    earlier answers inside the block it is told to treat as authoritative,
+    which is how a wrong figure gets repeated back as though the document
+    supported it.
+    """
+    result = PromptBuilder().build_prompt(PromptRequest(
+        question="re check",
+        retrieved_results=[_make_search_result()],
+        history=[ChatTurn(role="assistant", content="SENTINEL_PRIOR_ANSWER")],
+    ))
+
+    assert "SENTINEL_PRIOR_ANSWER" not in result.user_prompt
+    assert "SENTINEL_PRIOR_ANSWER" not in result.context
+
+
+def test_history_survives_the_no_context_path():
+    """The window is reported even when nothing was retrieved."""
+    result = PromptBuilder().build_prompt(PromptRequest(
+        question="re check",
+        retrieved_results=[],
+        history=[ChatTurn(role="user", content="earlier question")],
+    ))
+
+    assert result.has_context is False
+    assert [turn.content for turn in result.history] == ["earlier question"]
+
+
+@pytest.mark.parametrize("message", ["no", "nope", "re check", "it's not correct"])
+def test_corrections_are_not_treated_as_conversational_filler(message):
+    """A correction must reach retrieval, not the canned-reply table.
+
+    Classifying these as filler short-circuits the pipeline and answers a user
+    disputing a result with a cheery "Happy to help", which is what the live
+    chat was doing.
+    """
+    assert is_conversational(message) is False
+
+
+@pytest.mark.parametrize("message", ["hi", "thanks", "ok", "bye"])
+def test_genuine_filler_is_still_short_circuited(message):
+    """Pruning the corrections must not disturb real greetings."""
+    assert is_conversational(message) is True

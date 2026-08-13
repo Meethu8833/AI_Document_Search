@@ -1,0 +1,4 @@
+Smoke Test Policy
+
+The reimbursement limit for travel is 500 dollars per trip.
+Expense claims must be filed within 30 days.

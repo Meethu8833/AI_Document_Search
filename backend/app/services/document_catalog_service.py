@@ -80,7 +80,7 @@ class DocumentCatalogService:
 
         return self.catalog_dir / f"{document_id}{CATALOG_SUFFIX}"
 
-    def save(self, ingestion_result: IngestionResult) -> Path:
+    def save(self, ingestion_result: IngestionResult, owner_id: str | None = None) -> Path:
         """Persist a successful ingestion result as a catalog entry.
 
         The entry is written to a temporary file in the catalog directory and
@@ -89,6 +89,9 @@ class DocumentCatalogService:
 
         Args:
             ingestion_result: The completed result returned by IngestionService.
+            owner_id: Who uploaded the document, from ``Caller.owner_key``.
+                Defaults to None, which records the document as belonging to
+                nobody — readable by no one rather than by everyone.
 
         Returns:
             Path: The catalog file that was written.
@@ -102,6 +105,7 @@ class DocumentCatalogService:
             entry = DocumentCatalogEntry(
                 **ingestion_result.model_dump(),
                 created_at=datetime.now(timezone.utc),
+                owner_id=owner_id,
             )
             target_path = self.path_for(document_id)
             payload = json.dumps(entry.model_dump(mode="json"), indent=2)
@@ -156,9 +160,10 @@ class DocumentCatalogService:
                     )
 
         logger.info(
-            "catalog_write_completed | document_id=%s | filename=%s | path=%s",
+            "catalog_write_completed | document_id=%s | filename=%s | owner_id=%s | path=%s",
             document_id,
             entry.filename,
+            entry.owner_id or "none",
             target_path.name,
         )
         return target_path

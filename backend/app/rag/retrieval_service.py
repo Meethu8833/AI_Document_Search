@@ -45,6 +45,21 @@ class RetrievalRequest(BaseModel):
         default=None,
         description="Optional generic metadata filter dictionary"
     )
+    owner_id: Optional[str] = Field(
+        default=None,
+        description=(
+            "Restrict the search to vectors owned by this caller. Applied after any "
+            "caller-supplied `filters`, so it cannot be overridden by them."
+        )
+    )
+    document_ids: Optional[List[str]] = Field(
+        default=None,
+        description=(
+            "Restrict the search to this set of documents. Used to scope a question "
+            "that names no single document to the caller's own documents. An empty "
+            "list matches nothing, which is distinct from None (no constraint)."
+        )
+    )
     min_score: Optional[float] = Field(
         default=None,
         description="Optional similarity score threshold to filter out low-relevance results"
@@ -136,7 +151,27 @@ class RetrievalService:
             doc_id_log
         )
 
-        # 2. Generate the query embedding vector
+        # 2. A caller who owns nothing can match nothing.
+        #
+        # Short-circuited here rather than sent to the vector store as an empty
+        # `$in` filter: the query would cost an embedding call and a round trip
+        # to return the empty result this already knows. Distinct from
+        # document_ids=None, which means "no constraint".
+        if request.document_ids is not None and not request.document_ids:
+            duration_ms = (time.perf_counter() - start_time) * 1000.0
+            logger.info(
+                "Retrieval short-circuited | reason=caller owns no documents | duration_ms=%.2f",
+                duration_ms
+            )
+            return RetrievalResult(
+                question=request.question,
+                top_k=request.top_k,
+                results=[],
+                result_count=0,
+                processing_time_ms=duration_ms
+            )
+
+        # 3. Generate the query embedding vector
         try:
             query_embedding = await self.embedding_service.generate_query_embedding(request.question)
             logger.info("Query embedding successfully generated.")
@@ -144,15 +179,32 @@ class RetrievalService:
             logger.error("Embedding generation failed during retrieval: %s", str(err))
             raise RetrievalEmbeddingError(f"Failed to generate query embedding: {str(err)}") from err
 
-        # 3. Construct query filters
+        # 4. Construct query filters.
+        #
+        # Order is a security property here, not a style choice. The
+        # caller-supplied `filters` dict goes in FIRST, so that the ownership and
+        # document constraints below overwrite any same-named key a caller tried
+        # to set. Merging them the other way round would let a request smuggle in
+        # its own `owner_id` and read another caller's vectors.
         query_filter = {}
         if request.filters:
             query_filter.update(request.filters)
+
         if request.document_id:
             # Enforce document ID constraint using standard VectorStore metadata filter schema
             query_filter["document_id"] = {"$eq": request.document_id}
+        elif request.document_ids is not None:
+            # Scope to an explicit set. Only applied when no single document was
+            # named, since document_id is already the narrower constraint.
+            query_filter["document_id"] = {"$in": list(request.document_ids)}
 
-        # 4. Execute vector similarity query
+        if request.owner_id is not None:
+            # Vectors written before ownership was recorded carry no owner_id at
+            # all, so this filter excludes them. That is intended: unowned
+            # vectors belong to nobody and must not surface for anybody.
+            query_filter["owner_id"] = {"$eq": request.owner_id}
+
+        # 5. Execute vector similarity query
         try:
             results = await self.vector_store.query(
                 query_embedding=query_embedding,
@@ -163,7 +215,7 @@ class RetrievalService:
             logger.error("Vector store query failed during retrieval: %s", str(err))
             raise RetrievalVectorStoreError(f"Failed to query vector store: {str(err)}") from err
 
-        # 5. Apply similarity score threshold if specified
+        # 6. Apply similarity score threshold if specified
         if request.min_score is not None:
             results = [r for r in results if r.score >= request.min_score]
 

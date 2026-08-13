@@ -213,6 +213,11 @@ class PineconeVectorStore(VectorStore):
                 "source": emb.metadata.source,
                 "character_count": emb.character_count,
             }
+            # Only written when known. Pinecone rejects null metadata values, and
+            # an absent key is also what makes the owner filter exclude these
+            # vectors rather than match them — the fail-closed direction.
+            if embedding_result.owner_id is not None:
+                metadata["owner_id"] = embedding_result.owner_id
             pinecone_vectors.append({
                 "id": emb.chunk_id,
                 "values": emb.embedding,
