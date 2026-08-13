@@ -1,4 +1,5 @@
 # Python
+backend/app/uploads/*
 backend/venv/
 __pycache__/
 *.pyc
@@ -18,3 +19,4 @@ build/
 # OS
 .vscode/
 .idea/
+
