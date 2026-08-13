@@ -21,14 +21,18 @@ from pydantic import Field, ValidationError, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from dotenv import load_dotenv
 
-load_dotenv(ENV_FILE)
-
 logger = logging.getLogger(__name__)
 
 # Resolved from this file rather than the working directory, so `uvicorn`,
 # `pytest` and `alembic` all read the same backend/.env no matter where they are
 # invoked from. Values already present in the environment still take precedence.
 ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
+
+# The RAG pipeline reads its configuration with bare ``os.getenv`` at the point
+# of use, which never consults the .env file on its own. Loading it here — at
+# import of the settings module — is what puts those keys in the environment.
+# ``override=False`` keeps real environment variables authoritative.
+load_dotenv(ENV_FILE, override=False)
 
 # Argon2id and a database round trip cost real time, and the token lifetime is
 # a security parameter, so all three are configuration rather than constants.
