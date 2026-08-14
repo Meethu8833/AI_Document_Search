@@ -12,7 +12,6 @@ import AppShell from './components/layout/AppShell'
 import Sidebar from './components/layout/Sidebar'
 import { useGuest, useIsGuest } from './context/guestContext'
 import { mergeDocuments, upsertDocument } from './data/documents'
-import { knownDocuments } from './data/mockDocuments'
 import {
   loadChatThreads,
   loadSelectedDocumentId,
@@ -71,7 +70,7 @@ export default function App({ onSignIn, onSignUp }) {
     restart: restartGuestSession,
   } = useGuest()
 
-  const [documents, setDocuments] = useState(isGuest ? [] : knownDocuments)
+  const [documents, setDocuments] = useState([])
   /**
    * The id saved by the previous visit, if any. Kept apart from the selection
    * below because it may name a catalog document that has not arrived yet — see
@@ -81,7 +80,7 @@ export default function App({ onSignIn, onSignUp }) {
    */
   const [restoredDocumentId] = useState(loadSelectedDocumentId)
   const [selectedDocumentId, setSelectedDocumentId] = useState(() =>
-    isGuest ? null : (restoredDocumentId ?? knownDocuments[0]?.id ?? null),
+    isGuest ? null : (restoredDocumentId ?? null),
   )
   /**
    * Messages keyed by document id, seeded from the browser's saved history so a
@@ -154,9 +153,11 @@ export default function App({ onSignIn, onSignUp }) {
     isLoadingDocuments &&
     !visibleDocuments.some((document) => document.id === restoredDocumentId)
 
-  // Falling back to the first entry keeps a document active even if the seed
-  // list is ever emptied and the catalog becomes the only source, or if a
-  // restored id names a document that no longer exists. The fallback is held
+  // The backend catalog is the only source of documents, so a restored id can
+  // name one that has since been deleted — or that belongs to a different
+  // environment entirely. Falling back to the first visible entry keeps a real
+  // document active instead of leaving the chat pointed at an id the backend
+  // will reject with "document not found". The fallback is held
   // back only while a restore is still pending, so the conversation being
   // restored is never preceded by a flash of a different document's thread.
   //
@@ -169,6 +170,19 @@ export default function App({ onSignIn, onSignUp }) {
     null
   const activeDocumentId = selectedDocument?.id ?? null
   const messages = threads[activeDocumentId] ?? EMPTY_THREAD
+
+  // Forget a saved id the catalog never produced, so the next visit does not
+  // start out pointing at a document that no longer exists — or that belonged
+  // to a different environment. Only the stored value is cleared: the live
+  // selection already falls back to the first visible document above, so no
+  // state is set here and the render is not restarted. Waits for the catalog to
+  // finish loading, so a slow response is not mistaken for a missing document.
+  useEffect(() => {
+    if (isLoadingDocuments || restoredDocumentId === null) return
+    if (documents.some((document) => document.id === restoredDocumentId)) return
+
+    saveSelectedDocumentId(null)
+  }, [isLoadingDocuments, restoredDocumentId, documents])
 
   /**
    * True when there is nothing to ask about, so the chat is replaced by the
@@ -206,8 +220,8 @@ export default function App({ onSignIn, onSignUp }) {
     saveDocumentPrefs(documentPrefs)
   }, [documentPrefs])
 
-  // Load the persisted catalog once on startup. The seeded documents stay as a
-  // fallback: PDFs uploaded before the catalog existed have no entry to return.
+  // Load the persisted catalog once on startup. This is the only source of
+  // documents the user has not uploaded in this session.
   useEffect(() => {
     const controller = new AbortController()
     let cancelled = false
@@ -220,8 +234,8 @@ export default function App({ onSignIn, onSignUp }) {
         setDocuments((previous) => mergeDocuments(catalogDocuments, previous))
       })
       .catch((caught) => {
-        // Anything that is not an ApiError is a cancellation; the seeded
-        // documents already in state remain usable either way.
+        // Anything that is not an ApiError is a cancellation; documents
+        // uploaded in this session remain usable either way.
         if (!cancelled && caught instanceof ApiError) setDocumentsError(caught.message)
       })
       .finally(() => {
