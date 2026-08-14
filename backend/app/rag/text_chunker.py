@@ -8,7 +8,8 @@ import logging
 import uuid
 from typing import List, TypedDict
 from pydantic import BaseModel, Field
-from langchain_text_splitters import RecursiveCharacterTextSplitter
+
+from app.rag.recursive_splitter import RecursiveCharacterTextSplitter
 
 from app.services.pdf_loader import PDFExtractionResult
 from app.utils.exceptions import EmptyInputError, NoChunksGeneratedError
@@ -68,7 +69,7 @@ class ChunkingResultDict(TypedDict):
 class TextChunker:
     """Service responsible for chunking extracted PDF text page-by-page.
 
-    Uses LangChain's RecursiveCharacterTextSplitter to split text while preserving
+    Uses a local RecursiveCharacterTextSplitter to split text while preserving
     page boundaries. Empty pages are ignored, and chunks are never merged across
     different pages.
     """

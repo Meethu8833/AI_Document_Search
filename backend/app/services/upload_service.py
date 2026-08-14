@@ -17,6 +17,7 @@ from pathlib import Path
 from fastapi import UploadFile
 
 from app.services.document_extractors import SUPPORTED_EXTENSIONS, is_supported
+from app.services.storage_paths import resolve_upload_dir
 from app.utils.exceptions import (
     DocumentUploadError,
     InvalidFileException,
@@ -39,13 +40,10 @@ class UploadService:
         """Initialize UploadService with the directory to store uploaded files.
         
         Args:
-            upload_dir: Optional custom path to store files. Defaults to app/uploads/.
+            upload_dir: Optional custom path to store files. Defaults to the
+                UPLOAD_DIR environment variable, or app/uploads/ if unset.
         """
-        if upload_dir is None:
-            # Resolve directory to backend/app/uploads/ relative to this file
-            self.upload_dir = Path(__file__).resolve().parent.parent / "uploads"
-        else:
-            self.upload_dir = upload_dir
+        self.upload_dir = resolve_upload_dir(upload_dir)
 
         # Ensure upload directory exists
         self.upload_dir.mkdir(parents=True, exist_ok=True)

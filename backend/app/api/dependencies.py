@@ -33,12 +33,17 @@ from app.rag.chat_provider import ChatProvider, OllamaChatProvider, OpenAIChatPr
 from app.rag.chat_service import ChatService
 from app.rag.suggestion_service import SuggestionService
 from app.rag.ingestion_service import IngestionService
-from app.utils.exceptions import ChatProviderError, InvalidTokenError
+from app.utils.exceptions import ChatProviderError, EmbeddingError, InvalidTokenError
 
 logger = logging.getLogger(__name__)
 
 # Local Ollama is the project default: free, offline, and needs no API key.
 DEFAULT_CHAT_PROVIDER = "ollama"
+
+# The in-process sentence-transformers model stays the default for the same
+# reason: free and offline. Hosted deployments set EMBEDDING_PROVIDER=gemini,
+# since the local model needs more memory than a small container provides.
+DEFAULT_EMBEDDING_PROVIDER = "local"
 
 # `auto_error=False` so an absent or non-Bearer Authorization header returns
 # None here instead of FastAPI raising its own 403. Authentication failures must
@@ -90,8 +95,39 @@ def get_text_chunker() -> TextChunker:
 
 @lru_cache()
 def get_embedding_service() -> EmbeddingService:
-    """Returns a cached instance of the EmbeddingService orchestrator."""
-    return EmbeddingService()
+    """Returns a cached EmbeddingService using the EMBEDDING_PROVIDER backend.
+
+    Supported values are ``local`` (default, the in-process sentence-transformers
+    model) and ``gemini`` (the hosted API). Only the selected provider is
+    constructed, so the Gemini path never imports torch — which is the point of
+    the setting: the local model needs roughly 850MB of resident memory, more
+    than a small container has.
+
+    Raises:
+        EmbeddingError: If EMBEDDING_PROVIDER names an unsupported provider.
+    """
+    provider_name = (os.getenv("EMBEDDING_PROVIDER") or DEFAULT_EMBEDDING_PROVIDER).strip().lower()
+
+    if provider_name == "local":
+        logger.info("Embedding provider initialized | provider=local")
+        return EmbeddingService()
+
+    if provider_name == "gemini":
+        # Imported here, not at module scope, so the local path does not pay for
+        # a module it will not use and vice versa.
+        from app.rag.gemini_embedding_provider import GeminiEmbeddingProvider
+
+        provider = GeminiEmbeddingProvider()
+        logger.info(
+            "Embedding provider initialized | provider=gemini | model=%s | dimensions=%s",
+            provider.model_name,
+            provider.embedding_dimension or "model default",
+        )
+        return EmbeddingService(provider=provider)
+
+    raise EmbeddingError(
+        f"Unsupported EMBEDDING_PROVIDER '{provider_name}'. Supported values: 'local', 'gemini'."
+    )
 
 
 @lru_cache()
@@ -118,8 +154,9 @@ def get_prompt_builder() -> PromptBuilder:
 def get_chat_provider() -> ChatProvider:
     """Returns a cached ChatProvider selected by the CHAT_PROVIDER environment variable.
 
-    Supported values are ``ollama`` (default) and ``openai``. Only the selected
-    provider is constructed, so the Ollama path never requires OPENAI_API_KEY.
+    Supported values are ``ollama`` (default), ``openai`` and ``gemini``. Only
+    the selected provider is constructed, so the Ollama path never requires
+    OPENAI_API_KEY or GEMINI_API_KEY.
 
     Raises:
         ChatProviderError: If CHAT_PROVIDER names an unsupported provider.
@@ -143,8 +180,20 @@ def get_chat_provider() -> ChatProvider:
         )
         return provider
 
+    if provider_name == "gemini":
+        # Deferred import, consistent with the embedding factory above.
+        from app.rag.gemini_chat_provider import GeminiChatProvider
+
+        provider = GeminiChatProvider()
+        logger.info(
+            "Chat provider initialized | provider=gemini | model=%s",
+            provider.model_name
+        )
+        return provider
+
     raise ChatProviderError(
-        f"Unsupported CHAT_PROVIDER '{provider_name}'. Supported values: 'ollama', 'openai'."
+        f"Unsupported CHAT_PROVIDER '{provider_name}'. "
+        "Supported values: 'ollama', 'openai', 'gemini'."
     )
 
 

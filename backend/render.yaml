@@ -1,0 +1,103 @@
+# Render blueprint for the AI Document Search backend — free-tier configuration.
+#
+# Deploy with: Render Dashboard -> New -> Blueprint -> point at this repo.
+# `rootDir` makes every path below relative to backend/.
+#
+# Secrets (sync: false) are NOT stored in this file — Render prompts for them on
+# first deploy and keeps them encrypted. Never commit real values here.
+#
+# Three constraints shape this file, all of them consequences of "free":
+#
+#   1. The free instance has 512MB RAM. The local embedding model needs ~850MB
+#      on its own, so embeddings and chat both run against the Gemini API and
+#      requirements-deploy.txt omits torch entirely. Boot measures ~124MB.
+#   2. Free instances get no persistent disk. Uploaded files therefore live in
+#      the container and are LOST on every deploy, restart and idle spin-down —
+#      see UPLOAD_DIR below.
+#   3. Render's own free Postgres expires after 30 days, so DATABASE_URL points
+#      at an external Supabase instance instead.
+services:
+  - type: web
+    name: ai-document-search-api
+    runtime: python
+    plan: free
+    rootDir: backend
+    region: oregon
+
+    # The deploy-only requirements file: no torch, no sentence-transformers, no
+    # langchain. Installing plain requirements.txt here would pull ~3.8GB of
+    # CUDA wheels and fail the build.
+    buildCommand: pip install --upgrade pip && pip install -r requirements-deploy.txt
+
+    # Render supplies $PORT; binding to it is what makes the service reachable.
+    # Migrations run first so a fresh database gets the users table.
+    startCommand: alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1
+
+    healthCheckPath: /
+
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.11"
+
+      # --- Embeddings (Gemini API, no local model) ---
+      # 'local' would need torch, which is absent from requirements-deploy.txt
+      # and would not fit in 512MB regardless.
+      - key: EMBEDDING_PROVIDER
+        value: gemini
+      - key: EMBEDDING_MODEL
+        value: gemini-embedding-001
+      # gemini-embedding-001 returns 768 dimensions by default. Set to 384 only
+      # if you are reusing a Pinecone index that was built with the local BGE
+      # model; otherwise create the index at 768.
+      - key: EMBEDDING_DIMENSIONS
+        value: "768"
+
+      # --- Chat generation (Gemini API) ---
+      # Ollama cannot run here, and OpenAI is not free.
+      - key: CHAT_PROVIDER
+        value: gemini
+      - key: GEMINI_CHAT_MODEL
+        value: gemini-2.0-flash
+
+      # One key serves both chat and embeddings.
+      # Create it at https://aistudio.google.com/apikey
+      - key: GEMINI_API_KEY
+        sync: false
+
+      # --- Vector store (Pinecone free tier) ---
+      - key: PINECONE_API_KEY
+        sync: false
+      - key: PINECONE_INDEX_NAME
+        sync: false
+
+      # --- Storage ---
+      # A free instance has no persistent disk, so this is deliberately a plain
+      # container path: uploaded documents and their JSON catalog entries do not
+      # survive a restart. Ingested text remains searchable because the vectors
+      # live in Pinecone; it is the original files and the catalog listing that
+      # are lost. Attaching a disk (paid) or moving to object storage is the fix.
+      - key: UPLOAD_DIR
+        value: /tmp/uploads
+
+      # --- Authentication ---
+      # External Supabase Postgres: Render's free database is deleted after 30
+      # days, which would take every registered user account with it.
+      # Use the Session pooler URI from Supabase (Project Settings -> Database),
+      # rewritten to the driver this app uses:
+      #   postgresql+psycopg://postgres.<ref>:<password>@<host>:5432/postgres
+      - key: DATABASE_URL
+        sync: false
+
+      - key: JWT_SECRET_KEY
+        generateValue: true          # Render generates a strong secret
+      - key: JWT_ALGORITHM
+        value: HS256
+      - key: ACCESS_TOKEN_EXPIRE_MINUTES
+        value: "60"
+
+      # --- CORS ---
+      # Comma-separated frontend origins allowed to call this API, e.g.
+      # https://your-app.vercel.app. Unset means no cross-origin request is
+      # permitted at all.
+      - key: CORS_ALLOW_ORIGINS
+        sync: false

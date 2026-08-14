@@ -5,14 +5,16 @@ for domain upload errors, and initializes necessary directories on startup.
 """
 
 import logging
+import os
 from contextlib import asynccontextmanager
-from pathlib import Path
 
 from fastapi import FastAPI, Request, status
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.api.v1.router import api_router
 from app.core.config import ConfigurationError
+from app.services.storage_paths import resolve_upload_dir
 from app.utils.exceptions import (
     AuthError,
     EmailAlreadyRegisteredError,
@@ -68,7 +70,7 @@ logger = logging.getLogger(__name__)
 async def lifespan(app: FastAPI):
     """Handles startup and shutdown events for the application."""
     # Ensure upload directory exists on startup
-    upload_dir = Path(__file__).resolve().parent / "uploads"
+    upload_dir = resolve_upload_dir()
     upload_dir.mkdir(parents=True, exist_ok=True)
     logger.info("Upload directory initialized at: %s", upload_dir)
     yield
@@ -82,6 +84,42 @@ app = FastAPI(
     description="Clean Architecture API for AI-based document ingestion and search (RAG Chatbot)",
     lifespan=lifespan
 )
+
+
+# 3a. Cross-origin access for the deployed frontend
+#
+# In development the Vite dev server proxies /api to this backend, so the
+# browser sees a same-origin request and no CORS headers are needed. A built
+# frontend deployed to its own domain calls this API directly, and the browser
+# blocks it unless the origin is allowed here.
+#
+# Origins come from CORS_ALLOW_ORIGINS as a comma-separated list. It is left
+# empty by default: an unset value allows nothing, rather than defaulting to
+# "*", which would let any site on the internet make credentialed calls to this
+# API using a logged-in user's token.
+_cors_origins = [
+    origin.strip()
+    for origin in os.getenv("CORS_ALLOW_ORIGINS", "").split(",")
+    if origin.strip()
+]
+
+if _cors_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_cors_origins,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+        # The guest flow returns its remaining-quota counters in response
+        # headers; without this the browser hides them from the frontend.
+        expose_headers=["*"],
+    )
+    logger.info("CORS enabled for origins: %s", ", ".join(_cors_origins))
+else:
+    logger.warning(
+        "CORS_ALLOW_ORIGINS is not set — browser requests from a different "
+        "origin will be blocked. Set it to the frontend URL when deploying."
+    )
 
 
 # 4. Exception Handlers mapping domain exceptions to HTTP status codes

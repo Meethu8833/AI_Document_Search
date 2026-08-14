@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from app.schemas.document import DocumentCatalogEntry, IngestionResult
+from app.services.storage_paths import resolve_upload_dir
 from app.utils.exceptions import (
     DocumentCatalogCorruptError,
     DocumentCatalogError,
@@ -42,15 +43,11 @@ class DocumentCatalogService:
         """Initialize the service with the directory holding catalog entries.
 
         Args:
-            catalog_dir: Optional custom path. Defaults to app/uploads/, the same
-                directory UploadService writes PDFs into, so a document and its
-                metadata stay together.
+            catalog_dir: Optional custom path. Defaults to the same directory
+                UploadService writes documents into (UPLOAD_DIR, or app/uploads/
+                if unset), so a document and its metadata stay together.
         """
-        if catalog_dir is None:
-            # Resolve directory to backend/app/uploads/ relative to this file
-            self.catalog_dir = Path(__file__).resolve().parent.parent / "uploads"
-        else:
-            self.catalog_dir = catalog_dir
+        self.catalog_dir = resolve_upload_dir(catalog_dir)
 
         # Ensure catalog directory exists
         self.catalog_dir.mkdir(parents=True, exist_ok=True)
