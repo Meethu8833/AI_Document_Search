@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { SpinnerIcon } from '../icons/Icons'
+import GooeyLoader from './GooeyLoader'
 
 /**
  * The full-screen wait shown while the first request to the API is in flight.
@@ -74,31 +74,17 @@ export default function WakingScreen({ label = 'Loading' }) {
   )
 
   return (
-    <div className="flex min-h-dvh items-center justify-center bg-slate-50 px-6">
-      <div className="flex w-full max-w-sm flex-col items-center text-center">
-        {/* A ring behind the spinner, so the wait has some visual weight
-            without becoming a second thing to look at. */}
-        <div className="relative flex h-16 w-16 items-center justify-center">
-          <span
-            className="absolute inset-0 rounded-full bg-indigo-100"
-            // Decorative: the spinner already carries the "busy" meaning.
-            aria-hidden="true"
-          />
-          <span
-            className="absolute inset-0 animate-ping rounded-full bg-indigo-200 opacity-60"
-            aria-hidden="true"
-            style={{ animationDuration: '2s' }}
-          />
-          <SpinnerIcon className="relative h-7 w-7 text-indigo-600" />
-        </div>
+    <div className="flex min-h-dvh items-center justify-center bg-[#0f2031] px-6">
+      <div className="flex w-full max-w-md flex-col items-center text-center">
+        <GooeyLoader className="h-32 w-80" />
 
         {/* Reserves the space the copy will occupy, so its arrival does not
-            shift the spinner up the screen. */}
-        <div className="mt-6 min-h-[6.5rem]">
+            shift the loader up the screen. */}
+        <div className="mt-6 min-h-[6.5rem] max-w-sm">
           {stage.title && (
             <>
-              <p className="text-base font-semibold text-slate-900">{stage.title}</p>
-              <p className="mt-2 text-sm leading-relaxed text-slate-500">{stage.detail}</p>
+              <p className="text-base font-semibold text-slate-100">{stage.title}</p>
+              <p className="mt-2 text-sm leading-relaxed text-slate-400">{stage.detail}</p>
             </>
           )}
         </div>
