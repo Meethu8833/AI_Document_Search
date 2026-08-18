@@ -3,7 +3,7 @@ import { useAuth } from '../../context/authContext'
 import GuestProvider from '../../context/GuestProvider'
 import LoginPage from '../../pages/LoginPage'
 import RegisterPage from '../../pages/RegisterPage'
-import { SpinnerIcon } from '../icons/Icons'
+import WakingScreen from '../layout/WakingScreen'
 
 /**
  * Decides what the current session lets you see.
@@ -40,14 +40,12 @@ export default function AuthGate({ children }) {
   }, [])
 
   if (isRestoring) {
-    return (
-      <div className="flex min-h-dvh items-center justify-center bg-slate-50">
-        {/* Deliberately wordless: this window is usually a few hundred
-            milliseconds, and a message would flash more than it would inform. */}
-        <SpinnerIcon className="h-6 w-6 text-slate-400" />
-        <span className="sr-only">Restoring your session…</span>
-      </div>
-    )
+    // Usually a few hundred milliseconds, so this stays wordless at first —
+    // but the API sleeps when idle on its free tier, and the request that
+    // wakes it can take most of a minute. WakingScreen keeps quiet for the
+    // common case and explains itself only once the wait is long enough to
+    // look like a hang.
+    return <WakingScreen label="Restoring your session" />
   }
 
   // A signed-in user gets the app with no guest provider at all, so nothing
