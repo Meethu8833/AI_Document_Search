@@ -46,8 +46,11 @@ services:
         value: gemini
       - key: EMBEDDING_MODEL
         value: gemini-embedding-001
-      # gemini-embedding-001 returns 768 dimensions by default. Set to 384 only
-      # if you are reusing a Pinecone index that was built with the local BGE
+      # gemini-embedding-001 returns 768 dimensions by default. This MUST equal
+      # the dimension of the Pinecone index named by PINECONE_INDEX_NAME below:
+      # Pinecone rejects an upsert whose vectors are the wrong width, and the
+      # only symptom is a 500 "Failed to store document vectors." on upload.
+      # Set to 384 only if you are reusing an index built with the local BGE
       # model; otherwise create the index at 768.
       - key: EMBEDDING_DIMENSIONS
         value: "768"
@@ -56,8 +59,13 @@ services:
       # Ollama cannot run here, and OpenAI is not free.
       - key: CHAT_PROVIDER
         value: gemini
+      # Gemini retires model ids over time, and a retired id fails as a 404 —
+      # surfaced as a 502 "model was not found" on every chat request while
+      # uploads keep working, since embeddings use a different model. If that
+      # happens, list what this key can actually reach and pick a current id:
+      #   curl "https://generativelanguage.googleapis.com/v1beta/models?key=$GEMINI_API_KEY"
       - key: GEMINI_CHAT_MODEL
-        value: gemini-2.0-flash
+        value: gemini-3.6-flash
 
       # One key serves both chat and embeddings.
       # Create it at https://aistudio.google.com/apikey
@@ -65,6 +73,10 @@ services:
         sync: false
 
       # --- Vector store (Pinecone free tier) ---
+      # The index must be created at the same dimension as EMBEDDING_DIMENSIONS
+      # above (768 for Gemini). An index built for the local BGE model is 384
+      # and cannot serve Gemini vectors — it has to be recreated, not reused,
+      # because vectors of different widths are not comparable.
       - key: PINECONE_API_KEY
         sync: false
       - key: PINECONE_INDEX_NAME

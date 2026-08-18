@@ -45,7 +45,7 @@ from app.utils.exceptions import (
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_GEMINI_CHAT_MODEL = "gemini-2.0-flash"
+DEFAULT_GEMINI_CHAT_MODEL = "gemini-3.6-flash"
 DEFAULT_GEMINI_API_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 DEFAULT_TIMEOUT = 60.0
 DEFAULT_MAX_RETRIES = 3
@@ -73,7 +73,7 @@ class GeminiChatProvider(_TransientRetryMixin, ChatProvider):
         Args:
             api_key: Gemini API key. Defaults to GEMINI_API_KEY.
             model: Model id. Defaults to GEMINI_CHAT_MODEL, then
-                ``gemini-2.0-flash``.
+                ``gemini-3.6-flash``.
             base_url: API root. Defaults to GEMINI_API_BASE_URL.
             timeout: Per-request timeout in seconds. Defaults to GEMINI_TIMEOUT.
             max_retries: Retry budget for transient failures.
