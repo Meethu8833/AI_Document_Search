@@ -10,6 +10,7 @@ import UploadDialog from './components/documents/UploadDialog'
 import EmptyStateUpload from './components/onboarding/EmptyStateUpload'
 import AppShell from './components/layout/AppShell'
 import Sidebar from './components/layout/Sidebar'
+import WakingScreen from './components/layout/WakingScreen'
 import { useGuest, useIsGuest } from './context/guestContext'
 import { mergeDocuments, upsertDocument } from './data/documents'
 import {
@@ -190,10 +191,24 @@ export default function App({ onSignIn, onSignUp }) {
    *
    * Gated on the catalog having settled: during the initial fetch an existing
    * document list is merely unknown, not empty, and onboarding a returning user
-   * for the moment it takes to find out would be a false start. `isLoading` in
-   * the sidebar covers that window instead.
+   * for the moment it takes to find out would be a false start.
    */
   const needsFirstDocument = !isLoadingDocuments && visibleDocuments.length === 0
+
+  /**
+   * True while the very first catalog fetch is still in flight and nothing has
+   * been uploaded in this session.
+   *
+   * Neither screen can be chosen yet, so neither is shown. Committing to the
+   * chat window here — the previous behaviour — meant a first-time visitor
+   * watched a chat they cannot use, then had it swapped for the upload screen
+   * the moment the empty catalog landed. On a cold backend that swap is seconds
+   * apart and reads as the app changing its mind.
+   *
+   * A visitor who *does* have documents waits the same moment, but arrives at
+   * the chat once, already pointed at their restored conversation.
+   */
+  const isResolvingFirstScreen = isLoadingDocuments && documents.length === 0
 
   // Drop any in-flight request when the app unmounts.
   useEffect(() => () => abortRef.current?.abort(), [])
@@ -460,9 +475,12 @@ export default function App({ onSignIn, onSignUp }) {
         }
         // Hidden while onboarding: a rail whose only content is an empty-list
         // placeholder and a button that duplicates the one already filling the
-        // page is the same dead chrome this screen exists to remove.
+        // page is the same dead chrome this screen exists to remove. Hidden
+        // while the first screen is still being resolved too, so the rail does
+        // not appear only to be taken away again if the catalog comes back
+        // empty.
         renderSidebar={
-          needsFirstDocument
+          needsFirstDocument || isResolvingFirstScreen
             ? null
             : ({ onNavigate }) => (
                 <Sidebar
@@ -485,7 +503,9 @@ export default function App({ onSignIn, onSignUp }) {
               )
         }
       >
-        {needsFirstDocument ? (
+        {isResolvingFirstScreen ? (
+          <WakingScreen label="Loading your documents" fullscreen={false} />
+        ) : needsFirstDocument ? (
           <EmptyStateUpload
             onUploaded={handleUploaded}
             isGuest={isGuest}

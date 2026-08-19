@@ -55,8 +55,11 @@ const STAGES = [
 /**
  * @param {object} props
  * @param {string} [props.label] Screen-reader description of what is loading.
+ * @param {boolean} [props.fullscreen] True when this is the whole page, as it is
+ *   before the app chrome exists. False when it fills a region inside the shell,
+ *   where claiming the viewport's full height would push past the header.
  */
-export default function WakingScreen({ label = 'Loading' }) {
+export default function WakingScreen({ label = 'Loading', fullscreen = true }) {
   const [elapsed, setElapsed] = useState(0)
 
   // One interval for the whole screen, ticking once a second: the copy only
@@ -74,7 +77,11 @@ export default function WakingScreen({ label = 'Loading' }) {
   )
 
   return (
-    <div className="flex min-h-dvh items-center justify-center bg-slate-50 px-6">
+    <div
+      className={`flex items-center justify-center bg-slate-50 px-6 ${
+        fullscreen ? 'min-h-dvh' : 'min-h-0 flex-1'
+      }`}
+    >
       <div className="flex w-full max-w-sm flex-col items-center text-center">
         {/* A ring behind the spinner, so the wait has some visual weight
             without becoming a second thing to look at. */}
