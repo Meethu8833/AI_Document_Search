@@ -28,6 +28,21 @@
   }
 }
 
+/* One leaf of the loading book: standing at the right, swinging across the
+   spine to lie flat on the left, then held there while the leaves behind it
+   take their turn. `rotateY` runs to -180deg so the leaf lands face-down. */
+@keyframes page-flip {
+  0% {
+    transform: rotateY(0deg);
+  }
+  35% {
+    transform: rotateY(-180deg);
+  }
+  100% {
+    transform: rotateY(-180deg);
+  }
+}
+
 @keyframes typing-dot {
   0%,
   80%,
@@ -79,6 +94,14 @@
     opacity: 1;
     transform: none;
   }
+}
+
+/* Leaves share one cycle and are offset by negative delays in the component,
+   so the flips read as a continuous riffle rather than a stutter. */
+@utility animate-page-flip {
+  animation: page-flip 1.8s cubic-bezier(0.45, 0, 0.35, 1) infinite;
+  transform-origin: left center;
+  backface-visibility: hidden;
 }
 
 @utility animate-typing-dot {
